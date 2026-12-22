@@ -341,12 +341,13 @@ def registry_opener():
     return urllib.request.build_opener(HTTPSRedirect())
 
 
-def fetch(opener, url, limit):
-    actor, token = os.environ.get("GITHUB_ACTOR"), os.environ.get("GITHUB_TOKEN")
-    require(actor and token, "GITHUB_ACTOR and GITHUB_TOKEN are required")
+def fetch(opener, url, limit, authenticated=True):
     request = urllib.request.Request(url, method="GET")
-    auth = base64.b64encode((actor + ":" + token).encode()).decode("ascii")
-    request.add_unredirected_header("Authorization", "Basic " + auth)
+    if authenticated:
+        actor, token = os.environ.get("GITHUB_ACTOR"), os.environ.get("GITHUB_TOKEN")
+        require(actor and token, "GITHUB_ACTOR and GITHUB_TOKEN are required")
+        auth = base64.b64encode((actor + ":" + token).encode()).decode("ascii")
+        request.add_unredirected_header("Authorization", "Basic " + auth)
     try:
         with opener.open(request, timeout=30) as response:
             require(response.status == 200, "Unexpected registry response")
@@ -365,30 +366,38 @@ def fetch(opener, url, limit):
         raise ReleaseError("Registry connection failed") from None
 
 
-def registry_files(root, directory):
+def registry_files(root, directory, registry="github"):
     record = verify(root, directory)
     opener = registry_opener()
+    require(registry in {"github", "central"}, "Unrecognised registry")
+    base = ("https://maven.pkg.github.com/gmcnicol/saas-kernel" if registry == "github"
+            else "https://repo.maven.apache.org/maven2")
+    def registry_fetch(url, limit):
+        # Preserve the original GitHub path; Central never receives GitHub credentials.
+        return (fetch(opener, url, limit) if registry == "github"
+                else fetch(opener, url, limit, authenticated=False))
     for name, artifact in filenames(record["version"]).items():
-        url = ("https://maven.pkg.github.com/gmcnicol/saas-kernel/io/github/gmcnicol/"
-               + artifact + "/" + record["version"] + "/" + name)
-        original = fetch(opener, url, (Path(directory) / name).stat().st_size)
+        url = (base + "/io/github/gmcnicol/" + artifact + "/" + record["version"] + "/" + name)
+        original = registry_fetch(url, (Path(directory) / name).stat().st_size)
         require(original is None or digest(original) == record["files"][name], "Registry collision: original hash mismatch")
         yield name, original
-        signature = fetch(opener, url + ".asc", MAX_SIGNATURE)
+        signature = registry_fetch(url + ".asc", MAX_SIGNATURE)
         require(signature is None or bool(signature), "Empty registry signature")
         yield name + ".asc", signature
 
 
-def probe(root, directory):
-    present = [data is not None for _, data in registry_files(root, directory)]
+def probe(root, directory, registry="github"):
+    files = registry_files(root, directory) if registry == "github" else registry_files(root, directory, registry)
+    present = [data is not None for _, data in files]
     require(all(present) or not any(present), "Registry is partial; refusing overwrite")
     return {"state": "complete" if all(present) else "empty"}
 
 
-def verify_published(root, directory, download_directory):
+def verify_published(root, directory, download_directory, registry="github"):
     destination = external_directory(root, download_directory, new=True)
     require(not destination.is_relative_to(Path(directory).resolve()), "Downloads must be outside the staged payload")
-    payload = dict(registry_files(root, directory))
+    payload = dict(registry_files(root, directory) if registry == "github" else
+                   registry_files(root, directory, registry))
     require(all(data is not None for data in payload.values()), "Published release is incomplete")
     write_payload(destination, payload)
     return {"state": "complete"}
@@ -403,12 +412,18 @@ def main(argv=None):
         command.add_argument("directory")
         if name == "verify-published":
             command.add_argument("download_directory")
+        if name in {"probe", "verify-published"}:
+            command.add_argument("--registry", choices=("github", "central"), default="github")
     args = parser.parse_args(argv)
     try:
         if args.command == "check-version":
             result = check_version(ROOT, args.base_sha)
         elif args.command == "verify-published":
-            result = verify_published(ROOT, args.directory, args.download_directory)
+            result = (verify_published(ROOT, args.directory, args.download_directory)
+                      if args.registry == "github" else
+                      verify_published(ROOT, args.directory, args.download_directory, args.registry))
+        elif args.command == "probe" and args.registry == "central":
+            result = probe(ROOT, args.directory, "central")
         else:
             result = {"stage": stage, "verify": verify, "probe": probe}[args.command](ROOT, args.directory)
         print(json.dumps(result, sort_keys=True))

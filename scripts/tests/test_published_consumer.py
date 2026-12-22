@@ -29,6 +29,18 @@ class PublishedConsumerTests(unittest.TestCase):
             with self.assertRaises(FileExistsError):
                 consumer.prepare_consumer(destination, '0.2.0')
 
+    def test_central_consumer_settings_have_no_server_credentials_or_extra_repositories(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            destination = Path(temporary) / 'proof'
+            with patch.dict('os.environ', {'GITHUB_TOKEN': 'not-a-real-token'}):
+                application, repository = consumer.prepare_consumer(destination, '0.3.4', 'central')
+            settings = (destination / 'settings.xml').read_text()
+            self.assertEqual(len(list(ET.fromstring(settings))), 0)
+            self.assertNotIn('github', settings)
+            self.assertNotIn('not-a-real-token', settings)
+            self.assertIn('<kernel.version>0.3.4</kernel.version>', (application / 'pom.xml').read_text())
+            self.assertFalse(repository.exists())
+
     def test_missing_version_token_fails_instead_of_using_a_snapshot(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary) / 'source'

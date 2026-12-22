@@ -559,6 +559,18 @@ class RegistryTests(RepositoryTest):
                 release.verify_published(self.root, self.directory, downloads)
             opener.assert_not_called()
 
+    def test_central_download_is_anonymous_even_with_github_credentials(self):
+        payload = {url.replace("https://maven.pkg.github.com/gmcnicol/saas-kernel",
+                               "https://repo.maven.apache.org/maven2"): data
+                   for url, data in self.remote_payload().items()}
+        http = FakeHTTP(payload)
+        downloads = self.base / "central-downloads"
+        with patch.object(release, "registry_opener", return_value=http):
+            self.assertEqual(release.verify_published(self.root, self.directory, downloads, "central"),
+                             {"state": "complete"})
+        self.assertEqual({request.full_url for request in http.requests}, set(payload))
+        self.assertTrue(all(request.get_header("Authorization") is None for request in http.requests))
+
     def test_download_cannot_mutate_the_staged_payload(self):
         with patch.object(release, "registry_opener") as opener:
             with self.assertRaisesRegex(release.ReleaseError, "outside the staged"):
