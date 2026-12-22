@@ -17,7 +17,7 @@ io.github.gmcnicol:saas-kernel-taxi-generator:<version>
 
 Each includes the runtime/plugin JAR, sources, Javadocs, flattened consumer POM, and detached OpenPGP signatures. The parent reactor, acceptance-test contract, example Applications, and prototypes are not published. There is no third native coordinate: the runtime embeds the prepared library, ABI/build metadata, Cargo.lock, and committed Cedar patch. The original SDK remains a normal transitive dependency for the declared fallback route.
 
-Do not publish fresh local SNAPSHOTs, replace released bytes, or infer availability from a tag alone. Beginning with 0.3.4, the workflow also prepares a signed Maven Central Portal bundle from the exact verified bytes. The bundle alone is not evidence of publication. Central upload and the anonymous consumer proof described below are separately recorded.
+Do not publish fresh local SNAPSHOTs, replace released bytes, or infer availability from a tag alone. Beginning with 0.3.4, the workflow also prepares a signed Maven Central Portal bundle from the exact verified bytes. The bundle alone is not evidence of publication. Central upload runs automatically via the Publisher API after the GitHub proof; the release is complete only when the anonymous Central proof passes.
 
 ## Version and review policy
 
@@ -41,7 +41,7 @@ Build once before merge, test that output, then promote it unchanged. `.github/w
 6. On main, `scripts/promote.py` requires the matching merged same-repository PR and a successful `build.yml` PR run completed before merge. It selects only that successful run attempt's unexpired artifact. Missing, failed, foreign, forked, late, expired or ambiguous candidates stop publication; main does not fall back to rebuilding.
 7. Download outside the checkout, fetch the exact tested commit, and require its Git tree to equal merged main's tree. Only then check out that tested commit and run the existing strict receipt/payload/native verification. A merge commit may have a different SHA, but no source-file difference is allowed. The original receipt and bytes are not rewritten. **The release tag and signed source/adoption identity point to the actual tested build commit**, not a newly built main commit.
 8. Probe immutable registry state, reserve that tag without moving an existing tag, import the dedicated signer, and sign/deploy the tested files using Maven GPG `sign-and-deploy-file`. No producer lifecycle runs in publication.
-9. Download the actual registry files/signatures, compare their original hashes, verify signatures, and run the independent empty-repository packaged consumer. Only that consumer Application is built here; neither producer coordinate is rebuilt or substituted. Assemble the Central repository-layout ZIP from the verified, signed downloads, then publish the GitHub Release, ZIP and signed receipts only after this proof. Remove the ephemeral private keyring even on failure.
+9. Download the actual registry files/signatures, compare their original hashes, verify signatures, and run the independent empty-repository packaged consumer. Only that consumer Application is built here; neither producer coordinate is rebuilt or substituted. Assemble the Central repository-layout ZIP from the verified, signed downloads; submit it for automatic Central publication, check the exact public files/signatures and run a fresh anonymous Central consumer, then publish the GitHub Release, ZIP and signed receipts only after both registry proofs. Remove the ephemeral private keyring even on failure.
 
 The native route requires Linux x86_64/glibc >=2.36; the publication job uses Ubuntu 24.04. A passing Linux consumer does not certify other operating systems or hard native preemption. Producer test reports and the exact tested build payload have short, one-day Actions retention. Published receipts and Maven artifacts persist independently. Do not delete failed workflow runs or failed local measurement evidence.
 
@@ -103,10 +103,10 @@ Before adoption, verify the release's source tag, public signing-key fingerprint
 The confirmed target is the existing `io.github.gmcnicol` namespace, with
 the same two artefacts under the MIT licence for maintainer-owned material.
 The release job attaches `saas-kernel-<version>-central.zip` to its release
-after the GitHub registry proof. This ZIP contains only the original two
+after both registry proofs. This ZIP contains only the original two
 JAR/source/Javadoc/POM sets, their verified detached signatures and required
 MD5/SHA1/SHA256/SHA512 checksum sidecars in Maven repository layout. It is
-not a second build and is not a declaration of Central availability.
+not a second build. The workflow checks anonymous Central availability before publishing release metadata.
 
 First-time operator gate: verify contributor/copyright authority, complete
 the exact bundled third-party/native licence and notice review, verify
@@ -116,15 +116,34 @@ validation. Do not merge the licence-changing release until the rights and
 notice review is accepted. Do not alter historical release assets or
 remove third-party licence notices.
 
-For the initial publication, the owner uploads this verified ZIP at the
-Portal ([official bundle upload guide](https://central.sonatype.org/publish/publish-portal-upload/)),
-waits for validation, reviews the two coordinates and publishes only that
-deployment. A subsequent automated Publisher API integration can use
-protected publishing credentials; consumers never need those credentials.
-If upload or validation is ambiguous, inspect the existing deployment
-rather than blindly retrying or overwriting a coordinate.
+One-time publisher setup: sign into [Central Portal](https://central.sonatype.com/)
+with the verified namespace, generate a [publisher user token](https://central.sonatype.com/usertoken),
+and configure repository Actions secrets `CENTRAL_TOKEN_USERNAME` and
+`CENTRAL_TOKEN_PASSWORD`. Use a finite expiry and rotate before expiration.
+Never put these values into a POM, repository, chat or issue. Only the trusted
+main release job accesses them; consumers never require the publisher token.
 
-After Central reports the deployment published, independently verify that
+The existing release workflow imports the authorised signer and ensures its
+public key is discoverable via a Central-supported keyserver. After the
+existing GitHub registry proof, it assembles the Central bundle, probes the
+anonymous Central registry for this exact version and submits a single
+`AUTOMATIC` deployment using the [Publisher API](https://central.sonatype.org/publish/publish-portal-api/).
+It retains the returned non-secret deployment ID in the workflow log,
+waits for successful publication, then independently downloads and verifies
+all original files and signatures and runs a fresh anonymous consumer.
+Missing publisher credentials fail the job before any registry mutation.
+
+A partial or mismatched public version stops publication. On an ambiguous
+upload, validation failure, timeout or interrupted run, do not submit a
+new deployment blindly; use the logged deployment ID and Portal to inspect
+the original. A job rerun can verify a complete matching public release
+without uploading again, but refuses a second upload if Central is empty.
+If Central proves the previous submission failed permanently, resolve the
+validation issue and follow the existing reviewed patch-version retirement
+process, rather than silently reusing its coordinates. The original
+pre-merge artifact retention and signed receipt rules remain unchanged.
+
+The workflow automatically checks the following after the Portal reports publication. For independent local reproduction, verify that
 the exact release is retrievable without authentication. Check out the
 exact tested release tag; reconstruct the original external staged directory
 from the eight originals in the ZIP and the GitHub Release's

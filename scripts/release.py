@@ -386,8 +386,9 @@ def registry_files(root, directory, registry="github"):
         yield name + ".asc", signature
 
 
-def probe(root, directory):
-    present = [data is not None for _, data in registry_files(root, directory)]
+def probe(root, directory, registry="github"):
+    files = registry_files(root, directory) if registry == "github" else registry_files(root, directory, registry)
+    present = [data is not None for _, data in files]
     require(all(present) or not any(present), "Registry is partial; refusing overwrite")
     return {"state": "complete" if all(present) else "empty"}
 
@@ -411,6 +412,7 @@ def main(argv=None):
         command.add_argument("directory")
         if name == "verify-published":
             command.add_argument("download_directory")
+        if name in {"probe", "verify-published"}:
             command.add_argument("--registry", choices=("github", "central"), default="github")
     args = parser.parse_args(argv)
     try:
@@ -420,6 +422,8 @@ def main(argv=None):
             result = (verify_published(ROOT, args.directory, args.download_directory)
                       if args.registry == "github" else
                       verify_published(ROOT, args.directory, args.download_directory, args.registry))
+        elif args.command == "probe" and args.registry == "central":
+            result = probe(ROOT, args.directory, "central")
         else:
             result = {"stage": stage, "verify": verify, "probe": probe}[args.command](ROOT, args.directory)
         print(json.dumps(result, sort_keys=True))

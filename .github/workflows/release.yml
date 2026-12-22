@@ -35,7 +35,7 @@ jobs:
     needs: version
     if: github.repository == 'gmcnicol/saas-kernel' && github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.version.outputs.release == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 50
     permissions:
       actions: read
       contents: write
@@ -45,6 +45,15 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       VERSION: ${{ needs.version.outputs.version }}
     steps:
+      - name: Ensure Central publisher credentials are configured before any publication
+        env:
+          CENTRAL_TOKEN_USERNAME: ${{ secrets.CENTRAL_TOKEN_USERNAME }}
+          CENTRAL_TOKEN_PASSWORD: ${{ secrets.CENTRAL_TOKEN_PASSWORD }}
+        run: |
+          test -n "$CENTRAL_TOKEN_USERNAME" && test -n "$CENTRAL_TOKEN_PASSWORD" || {
+            echo 'Configure both Central publisher Actions secrets before release.'
+            exit 1
+          }
       - name: Set isolated signing directory
         run: echo "GNUPGHOME=$RUNNER_TEMP/kernel-release-gnupg" >> "$GITHUB_ENV"
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -111,6 +120,24 @@ jobs:
         run: python3 scripts/verify-published-consumer.py "$RUNNER_TEMP/kernel-release" "$RUNNER_TEMP/registry-consumer"
       - name: Assemble Maven Central bundle from verified downloads
         run: python3 scripts/central-bundle.py "$RUNNER_TEMP/kernel-release" "$RUNNER_TEMP/published" "$RUNNER_TEMP/central-bundle"
+      - name: Make the already-public release signing key discoverable
+        run: |
+          expected=$(tr -d '\r\n' < .github/release-key.fingerprint)
+          gpg --batch --keyserver hkps://keyserver.ubuntu.com --send-keys "$expected"
+      - name: Publish exact bundle automatically to Maven Central
+        id: central
+        env:
+          CENTRAL_TOKEN_USERNAME: ${{ secrets.CENTRAL_TOKEN_USERNAME }}
+          CENTRAL_TOKEN_PASSWORD: ${{ secrets.CENTRAL_TOKEN_PASSWORD }}
+        run: python3 scripts/central-publish.py "$RUNNER_TEMP/kernel-release" "$RUNNER_TEMP/central-bundle"
+      - name: Independently verify published Central artifacts and signatures
+        run: |
+          python3 scripts/release.py verify-published "$RUNNER_TEMP/kernel-release" "$RUNNER_TEMP/central-published" --registry central
+          for file in "$RUNNER_TEMP/central-published"/*.asc; do
+            gpg --batch --verify "$file" "${file%.asc}"
+          done
+      - name: Prove an anonymous consumer from Maven Central
+        run: python3 scripts/verify-published-consumer.py "$RUNNER_TEMP/kernel-release" "$RUNNER_TEMP/central-consumer" --registry central
       - name: Publish versioned source and provenance receipt
         env:
           BUILD_SHA: ${{ steps.candidate.outputs.build_sha }}

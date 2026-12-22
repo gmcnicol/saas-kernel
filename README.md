@@ -32,8 +32,8 @@ it does not itself publish or prove registry availability.**
 Full verification: `./mvnw --batch-mode clean verify`. There are exactly two release
 artifacts: `io.github.gmcnicol:saas-kernel` and
 `io.github.gmcnicol:saas-kernel-taxi-generator`, same version. The project is MIT-licensed for new releases (see [third-party notices](THIRD-PARTY-NOTICES.md)). Signed, immutable
-releases use [the main-merge pipeline](docs/releasing.md), preparing the same bytes for Maven Central and GitHub Packages, with
-an empty-repository consumer proof before the release receipt is published.
+releases use [the main-merge pipeline](docs/releasing.md), publishing the same tested bytes to Maven Central and GitHub Packages, with
+independent empty-repository consumer proofs before the release receipt is published.
 See [0.3.4 public distribution preparation](docs/releases/0.3.4.md), [0.3.3 build-once promotion](docs/releases/0.3.3.md),
 [0.3.2 advisory regressions and qualification reconciliation](docs/releases/0.3.2.md),
 [0.3.1 Cedar boundary and lifecycle fixes](docs/releases/0.3.1.md), and the
