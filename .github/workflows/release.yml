@@ -109,6 +109,8 @@ jobs:
           done
       - name: Prove a fresh consumer from registry coordinates
         run: python3 scripts/verify-published-consumer.py "$RUNNER_TEMP/kernel-release" "$RUNNER_TEMP/registry-consumer"
+      - name: Assemble Maven Central bundle from verified downloads
+        run: python3 scripts/central-bundle.py "$RUNNER_TEMP/kernel-release" "$RUNNER_TEMP/published" "$RUNNER_TEMP/central-bundle"
       - name: Publish versioned source and provenance receipt
         env:
           BUILD_SHA: ${{ steps.candidate.outputs.build_sha }}
@@ -124,7 +126,8 @@ jobs:
             --title "SaaS Kernel $VERSION" --notes-file "docs/releases/$VERSION.md" \
             "$stage/release.json" "$RUNNER_TEMP/release.json.asc" \
             "$stage/kernel-adoption.properties" "$RUNNER_TEMP/kernel-adoption.properties.asc" \
-            "$stage/SHA256SUMS" "$RUNNER_TEMP/SHA256SUMS.asc" .github/release-key.asc
+            "$stage/SHA256SUMS" "$RUNNER_TEMP/SHA256SUMS.asc" .github/release-key.asc \
+            "$RUNNER_TEMP/central-bundle/saas-kernel-$VERSION-central.zip"
       - name: Remove the ephemeral private keyring
         if: always()
         run: |

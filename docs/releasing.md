@@ -2,7 +2,7 @@
 
 ## Publication contract
 
-GitHub Packages is the authoritative Maven registry:
+GitHub Packages remains the original release registry and historical compatibility source:
 
 ```text
 https://maven.pkg.github.com/gmcnicol/saas-kernel
@@ -17,7 +17,7 @@ io.github.gmcnicol:saas-kernel-taxi-generator:<version>
 
 Each includes the runtime/plugin JAR, sources, Javadocs, flattened consumer POM, and detached OpenPGP signatures. The parent reactor, acceptance-test contract, example Applications, and prototypes are not published. There is no third native coordinate: the runtime embeds the prepared library, ABI/build metadata, Cargo.lock, and committed Cedar patch. The original SDK remains a normal transitive dependency for the declared fallback route.
 
-Do not publish fresh local SNAPSHOTs, replace released bytes, or infer availability from a tag alone. Maven Central is not the publication target for this pipeline; the earlier Central-only profile and registry lookup have been replaced.
+Do not publish fresh local SNAPSHOTs, replace released bytes, or infer availability from a tag alone. Beginning with 0.3.4, the workflow also prepares a signed Maven Central Portal bundle from the exact verified bytes. The bundle alone is not evidence of publication. Central upload and the anonymous consumer proof described below are separately recorded.
 
 ## Version and review policy
 
@@ -41,7 +41,7 @@ Build once before merge, test that output, then promote it unchanged. `.github/w
 6. On main, `scripts/promote.py` requires the matching merged same-repository PR and a successful `build.yml` PR run completed before merge. It selects only that successful run attempt's unexpired artifact. Missing, failed, foreign, forked, late, expired or ambiguous candidates stop publication; main does not fall back to rebuilding.
 7. Download outside the checkout, fetch the exact tested commit, and require its Git tree to equal merged main's tree. Only then check out that tested commit and run the existing strict receipt/payload/native verification. A merge commit may have a different SHA, but no source-file difference is allowed. The original receipt and bytes are not rewritten. **The release tag and signed source/adoption identity point to the actual tested build commit**, not a newly built main commit.
 8. Probe immutable registry state, reserve that tag without moving an existing tag, import the dedicated signer, and sign/deploy the tested files using Maven GPG `sign-and-deploy-file`. No producer lifecycle runs in publication.
-9. Download the actual registry files/signatures, compare their original hashes, verify signatures, and run the independent empty-repository packaged consumer. Only that consumer Application is built here; neither producer coordinate is rebuilt or substituted. Publish the GitHub Release and signed receipts only after this proof. Remove the ephemeral private keyring even on failure.
+9. Download the actual registry files/signatures, compare their original hashes, verify signatures, and run the independent empty-repository packaged consumer. Only that consumer Application is built here; neither producer coordinate is rebuilt or substituted. Assemble the Central repository-layout ZIP from the verified, signed downloads, then publish the GitHub Release, ZIP and signed receipts only after this proof. Remove the ephemeral private keyring even on failure.
 
 The native route requires Linux x86_64/glibc >=2.36; the publication job uses Ubuntu 24.04. A passing Linux consumer does not certify other operating systems or hard native preemption. Producer test reports and the exact tested build payload have short, one-day Actions retention. Published receipts and Maven artifacts persist independently. Do not delete failed workflow runs or failed local measurement evidence.
 
@@ -94,9 +94,53 @@ Use credentials in private Maven settings, never the POM:
 </server></servers>
 ```
 
-Set both dependency and generator plugin versions to `0.3.3`. Cedar advisory boundary fixes require 0.3.1 or later; the earlier 0.2.x/0.3.0 coordinates retain the affected SDK and must not be treated as patched. `actions/setup-java` can create that server entry with `server-id: github`; provide `GITHUB_TOKEN` through the environment of the consuming Maven step and grant only `contents: read`/`packages: read`. The published consumer POMs have no unresolved reactor parent or unpublished production dependency.
+For historical GitHub Packages releases, pin both dependency and generator plugin to the same version, e.g. `0.3.3`. Cedar advisory boundary fixes require 0.3.1 or later; the earlier 0.2.x/0.3.0 coordinates retain the affected SDK and must not be treated as patched. `actions/setup-java` can create that server entry with `server-id: github`; provide `GITHUB_TOKEN` through the environment of the consuming Maven step and grant only `contents: read`/`packages: read`. The published consumer POMs have no unresolved reactor parent or unpublished production dependency.
 
 Before adoption, verify the release's source tag, public signing-key fingerprint, detached signatures, JAR hashes, and `kernel-adoption.properties`. Regenerate bindings with the same-version plugin and check the packaged native/patch/lock identities, not just a declared property. `scripts/verify-published-consumer.py` is the release pipeline's empty-repository proof; ordinary consumers do not run the producer native build or use its private staging files.
+
+## Public Maven Central distribution (from 0.3.4)
+
+The confirmed target is the existing `io.github.gmcnicol` namespace, with
+the same two artefacts under the MIT licence for maintainer-owned material.
+The release job attaches `saas-kernel-<version>-central.zip` to its release
+after the GitHub registry proof. This ZIP contains only the original two
+JAR/source/Javadoc/POM sets, their verified detached signatures and required
+MD5/SHA1/SHA256/SHA512 checksum sidecars in Maven repository layout. It is
+not a second build and is not a declaration of Central availability.
+
+First-time operator gate: verify contributor/copyright authority, complete
+the exact bundled third-party/native licence and notice review, verify
+namespace ownership at [Central Portal](https://central.sonatype.com/),
+and confirm the existing release signing key is available to Central
+validation. Do not merge the licence-changing release until the rights and
+notice review is accepted. Do not alter historical release assets or
+remove third-party licence notices.
+
+For the initial publication, the owner uploads this verified ZIP at the
+Portal ([official bundle upload guide](https://central.sonatype.org/publish/publish-portal-upload/)),
+waits for validation, reviews the two coordinates and publishes only that
+deployment. A subsequent automated Publisher API integration can use
+protected publishing credentials; consumers never need those credentials.
+If upload or validation is ambiguous, inspect the existing deployment
+rather than blindly retrying or overwriting a coordinate.
+
+After Central reports the deployment published, independently verify that
+the exact release is retrievable without authentication. Check out the
+exact tested release tag; reconstruct the original external staged directory
+from the eight originals in the ZIP and the GitHub Release's
+`release.json`, `kernel-adoption.properties` and `SHA256SUMS`, verifying
+the signed receipts with the pinned signer. Run:
+
+```sh
+python3 scripts/release.py verify-published "$STAGE" "$NEW_PUBLIC_DOWNLOADS" --registry central
+# Verify all downloaded .asc signatures against the pinned release key.
+python3 scripts/verify-published-consumer.py "$STAGE" "$NEW_CONSUMER" --registry central
+```
+
+Only after the byte checks, signature verification and real consumer proof
+succeed should downstream consumers switch both exact versions to Central,
+removing the GitHub Packages repository/pluginRepository and its dedicated
+reader credential. No additional Maven repository declarations are needed.
 
 ## Useful local verification
 
