@@ -16,6 +16,18 @@ _Avoid_: Platform, framework, core kernel
 An extension defining a product domain through semantic types, facts, actions, policies, and action handling.
 _Avoid_: Product pack, domain plugin
 
+**Active Contract**:
+A versioned declaration in a **Semantic Pack** available for current use in a **Business Workflow**. A declaration can be present in a **Semantic Pack** before it becomes active.
+
+**Promotion**:
+The explicit switch to a staged **Semantic Pack** and its **Authorisation Bundle** as the current pair for an **Application**. Readiness alone does not make staged additions active.
+
+**Contract Withdrawal**:
+The end of new use of an **Active Contract**. Outstanding **Action Offers** for a withdrawn **Action** are no longer usable, but accepted **Intents** still require execution support.
+
+**Evidence-only Contract**:
+A versioned declaration retained to interpret historical references after no new or outstanding work can require its execution.
+
 **Taxi Java Binding**:
 The generated Java representation of a semantic type or operation declared in Taxi. Taxi remains the source of meaning.
 _Avoid_: Canonical schema, hand-written DTO, domain model
@@ -101,7 +113,7 @@ The versioned Action input submitted with an Action Offer for Taxi validation be
 _Avoid_: Intent, unvalidated Intent
 
 **Stale Intent**:
-An Intent whose expected Projected State or Semantic Pack no longer matches current execution context, so it cannot be handled as originally accepted.
+An **Intent** that cannot be handled as accepted because its expected **Projected State** or required semantic contract no longer matches the execution context. A compatible **Semantic Pack** change alone does not make an **Intent** stale.
 _Avoid_: Failed Intent, obsolete command
 
 **Event**:
