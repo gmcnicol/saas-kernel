@@ -75,6 +75,15 @@ jobs:
           ! grep -q '<parent>' kernel/.flattened-pom.xml
           ! grep -q '<parent>' taxi-generator/.flattened-pom.xml
           grep -q '<url>https://github.com/gmcnicol/saas-kernel</url>' kernel/.flattened-pom.xml
+          for module in kernel taxi-generator; do
+            grep -q '<name>MIT License</name>' "$module/.flattened-pom.xml"
+          done
+          for artifact in "kernel/target/saas-kernel-$VERSION.jar" "taxi-generator/target/saas-kernel-taxi-generator-$VERSION.jar"; do
+            jar tf "$artifact" > "$RUNNER_TEMP/kernel-license-entries.txt"
+            for notice in LICENSE LICENSE-APACHE THIRD-PARTY-NOTICES.md; do
+              grep -Fxq "META-INF/$notice" "$RUNNER_TEMP/kernel-license-entries.txt"
+            done
+          done
           jar tf "applications/keep-in-touch-crm/target/keep-in-touch-crm-$VERSION.jar" | grep -q '^BOOT-INF/'
           jar tf "applications/ledgerling/target/ledgerling-$VERSION.jar" | grep -q '^BOOT-INF/'
           test -z "$(find . -name Dockerfile -print -quit)"

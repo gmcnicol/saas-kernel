@@ -13,7 +13,7 @@
 
     <groupId>io.github.gmcnicol</groupId>
     <artifactId>saas-kernel-reactor</artifactId>
-    <version>0.3.3</version>
+    <version>0.3.4</version>
     <packaging>pom</packaging>
     <name>SaaS Kernel Reactor</name>
     <description>Product-neutral semantic workflow mechanics for Spring Boot Applications.</description>
@@ -21,8 +21,8 @@
 
     <licenses>
         <license>
-            <name>Apache License, Version 2.0</name>
-            <url>https://www.apache.org/licenses/LICENSE-2.0.txt</url>
+            <name>MIT License</name>
+            <url>https://opensource.org/license/mit</url>
             <distribution>repo</distribution>
         </license>
     </licenses>
