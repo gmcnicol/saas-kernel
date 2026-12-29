@@ -37,8 +37,8 @@ public final class GenerateMojo extends AbstractMojo {
     @Parameter(defaultValue = "${plugin.version}", readonly = true, required = true)
     private String pluginVersion;
 
-    @Parameter(property = "kernel.conformance", defaultValue = "false")
-    private boolean conformance;
+    @Parameter(defaultValue = "${session}", readonly = true, required = true)
+    private org.apache.maven.execution.MavenSession session;
 
     @Parameter
     private List<TaxiImport> imports = List.of();
@@ -46,6 +46,8 @@ public final class GenerateMojo extends AbstractMojo {
     @Override
     public void execute() throws MojoExecutionException {
         try {
+            boolean conformance = ConformanceMojo.enabled(session);
+            if (conformance) ConformanceMojo.prepare(project);
             var runtime = project.getDependencies().stream()
                     .filter(dependency -> dependency.getGroupId().equals("io.github.gmcnicol"))
                     .filter(dependency -> dependency.getArtifactId().equals("saas-kernel"))
@@ -53,10 +55,9 @@ public final class GenerateMojo extends AbstractMojo {
                     .orElseThrow(() -> new IllegalArgumentException("Application must depend on saas-kernel " + pluginVersion));
             if (!Objects.equals(runtime.getVersion(), pluginVersion)) {
                 throw new IllegalArgumentException(
-                        "saas-kernel and saas-kernel-taxi-generator versions must match: "
+                        (conformance ? "SK008: " : "") + "saas-kernel and saas-kernel-taxi-generator versions must match: "
                                 + runtime.getVersion() + " != " + pluginVersion);
             }
-            if (conformance) ConformanceMojo.requireBinding(project);
             var result = TaxiJavaGenerator.generate(
                     sourceDirectory.toPath(), outputDirectory.toPath(), basePackage, pluginVersion,
                     imports.stream().map(this::resolve).toList());
@@ -67,8 +68,8 @@ public final class GenerateMojo extends AbstractMojo {
             generatedIndex.addInclude("META-INF/saas-kernel/**");
             project.addResource(generatedIndex);
             if (conformance) {
-                project.setContextValue(ConformanceMojo.INDEX, new ConformanceMojo.Generation(basePackage,
-                        Files.readAllBytes(outputDirectory.toPath().resolve(ConformanceMojo.INDEX))));
+                ConformanceMojo.generated(project, basePackage,
+                        Files.readAllBytes(outputDirectory.toPath().resolve(ConformanceMojo.INDEX)));
             }
         } catch (Exception exception) {
             throw new MojoExecutionException(exception.getMessage(), exception);

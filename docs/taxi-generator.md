@@ -29,8 +29,19 @@ plugin, with the runtime, generator and test-scoped
 </execution>
 ```
 
-The shared test library is currently reactor-only. Run a configured example from
-this checkout with Java 25 and Docker:
+Pass the generated module run ID to Surefire and, if used, Failsafe in their
+respective plugin configurations. Do not set it on the command line.
+
+```xml
+<configuration>
+  <systemPropertyVariables>
+    <kernel.conformance.runId>${kernel.conformance.runId}</kernel.conformance.runId>
+  </systemPropertyVariables>
+</configuration>
+```
+
+The shared test library is not published. Run a configured example from this
+checkout with Java 25, Docker and the [native build prerequisites](getting-started.md):
 
 ```sh
 ./mvnw -pl applications/ledgerling -am verify -Dkernel.conformance=true -Dinvoker.skip=true
@@ -42,25 +53,22 @@ Use `verify`, not `package`, to execute the check.
 
 ### Checks and limits
 
-- **SK001–SK003:** inspect compiled Application methods, including lambda bodies.
-  Reject direct projector or candidate-write calls, recognised JDBC, Spring JDBC,
-  Spring Data and JPA mutations outside bound projector lambdas or workflow-data
-  callbacks, and recognised raw query paths reachable from Spring MVC mappings.
-  Private write helpers must be exclusive to approved callbacks. A Kernel call
-  elsewhere does not excuse a second write.
-- **SK004/SK008:** compare the compiled Semantic Index with this run's generated
-  bytes, check generated classes, slot bindings and matching dependency versions.
-- **SK009:** match shared contract tests implemented by the Application against
-  current Surefire/Failsafe XML reports. Use standard report locations and JUnit
-  method names. Missing, failed, skipped or stale required cases fail the build.
+- **SK001–SK004/SK006:** match generated slots to compiled Spring factories and
+  callbacks. Trace known writes, eligibility decisions and protected outputs
+  through helpers, method references and lambdas. A separate Kernel call cannot
+  excuse a second mutation. The CRM example intentionally fails when enabled:
+  `CrmContactQueries.create` writes directly and `all` returns raw data.
+- **SK005/SK007:** use the test-only PostgreSQL contract for Application migrations,
+  reviewed ownership, upgrades, pending and applied values, history and erasure.
+- **SK008:** compare tested classes and resources with the final plain or Spring
+  Boot JAR. Match producer bytes to the active reactor or supplied digests.
+- **SK009:** reconcile required contracts, protected HTTP routes, dynamic test
+  cases and current JUnit Platform events with Surefire/Failsafe results.
+  Missing, duplicate, skipped, changed or stale required proof fails verification.
 
-This is a structural check and test-result check, not complete proof of all nine
-rules. It does not infer business meaning, trace arbitrary reflection, dynamic SQL,
-database triggers or every external destination, prove data lifecycle coverage,
-or authenticate reports or release artefacts. An endpoint-to-query path requires
-review even if the endpoint does not return the queried values. The CRM fixture
-intentionally remains a failing example when enabled: `CrmContactQueries.create`
-performs a direct domain write.
+See the [rule and test matrix](conformance.md) for reproducible commands,
+`target/kernel-conformance/result.properties`, supported adapters and gaps.
+A pass covers the checked paths, not all possible business behaviour.
 
 ## Java mapping
 

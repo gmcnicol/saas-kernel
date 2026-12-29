@@ -22,6 +22,7 @@ public interface AuthorisedDisclosureContract<P> {
     }
     default String text(DisclosureBytes bytes) { return new String(bytes.copy(), StandardCharsets.UTF_8); }
 
+    @ContractListener.Cases({"purpose", "tenant", "principal", "scope", "fields", "bundle", "policy", "missing"})
     @org.junit.jupiter.api.TestFactory default java.util.stream.Stream<org.junit.jupiter.api.DynamicTest> lineageRejectsDifferentTrustedReleaseContext() {
         return java.util.stream.Stream.of("purpose", "tenant", "principal", "scope", "fields", "bundle", "policy", "missing")
                 .map(mode -> org.junit.jupiter.api.DynamicTest.dynamicTest(mode, () -> {
@@ -142,6 +143,7 @@ public interface AuthorisedDisclosureContract<P> {
         assertThat(delivered).containsExactly(f.json(), f.json());
     }
 
+    @ContractListener.Cases({"VALUE", "IDENTITY", "WITHDRAW", "REVISION", "AUTHORITY", "DEPENDENCY"})
     @org.junit.jupiter.api.TestFactory default java.util.stream.Stream<org.junit.jupiter.api.DynamicTest> bufferedAnswersAreNeverPromotedToNewSourceLineage() {
         return java.util.stream.Stream.of(Change.VALUE, Change.IDENTITY, Change.WITHDRAW, Change.REVISION, Change.AUTHORITY, Change.DEPENDENCY)
                 .map(change -> org.junit.jupiter.api.DynamicTest.dynamicTest(change.name(), () -> {

@@ -35,7 +35,17 @@ class ConformanceTests {
         execution.setPhase("none");
         assertThrows(IllegalArgumentException.class, () -> ConformanceMojo.requireBinding(project));
         execution.setPhase("verify");
+        assertThrows(IllegalArgumentException.class, () -> ConformanceMojo.requireBinding(project));
+        execution.setPhase("generate-sources");
+        execution.removeGoal("conformance");
+        var verify = new PluginExecution();
+        verify.setId("kernel-conformance");
+        verify.addGoal("conformance");
+        verify.setPhase("verify");
+        plugin.addExecution(verify);
         ConformanceMojo.requireBinding(project);
+        verify.addGoal("conformance");
+        assertThrows(IllegalArgumentException.class, () -> ConformanceMojo.requireBinding(project));
     }
 
     @Test void detectsAnAddedWriteWithoutChangingTheModel() throws Exception {

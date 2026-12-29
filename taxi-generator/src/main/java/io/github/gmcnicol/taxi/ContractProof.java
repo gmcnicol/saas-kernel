@@ -1,101 +1,183 @@
 package io.github.gmcnicol.taxi;
 
+import static java.nio.charset.StandardCharsets.UTF_8;
+
 import java.io.IOException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.Instant;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.HexFormat;
+import java.util.Map;
 import java.util.Set;
-import java.util.TreeSet;
-import java.util.zip.ZipFile;
 import javax.xml.parsers.DocumentBuilderFactory;
 import javax.xml.parsers.ParserConfigurationException;
 import org.apache.maven.plugin.MojoFailureException;
-import org.objectweb.asm.ClassReader;
-import org.objectweb.asm.Opcodes;
-import org.objectweb.asm.tree.ClassNode;
 import org.w3c.dom.Element;
 import org.xml.sax.SAXException;
 
-/** Match inherited JUnit cases in the versioned library to fresh consumer test results. */
+/** Reconcile approved bytecode, Maven test reports and the fork's ordered Jupiter event digest. */
 final class ContractProof {
-    private static final String PACKAGE = "io/github/gmcnicol/kernel/contract/";
-
+    /** Report-only compatibility seam for the original fixture. Never used for an enabled build. */
     static void verify(Path library, Path tests, Path build, Instant start, Set<String> required)
             throws IOException, MojoFailureException {
-        if (!Files.isDirectory(tests)) throw new MojoFailureException("SK009: missing Application test classes");
-        var missing = new TreeSet<>(required);
-        var expected = new TreeSet<String>();
-        try (var jar = Files.isDirectory(library) ? null : new ZipFile(library.toFile());
-                var files = Files.walk(tests)) {
-            for (var file : files.filter(p -> p.toString().endsWith(".class")).toList()) {
-                var type = new ClassReader(Files.readAllBytes(file));
-                if ((type.getAccess() & Opcodes.ACC_ABSTRACT) != 0) continue;
-                var parents = new HashSet<>(java.util.List.of(type.getInterfaces()));
-                parents.add(type.getSuperName());
-                for (String parent : parents) {
-                    collect(library, jar, parent, type.getClassName().replace('/', '.'), missing, expected);
+        reports(ContractCases.expected(library, tests, build, required), build, start, null);
+    }
+
+    static int verify(Path library, Path tests, Path build, Instant start, Set<String> required, String runId)
+            throws IOException, MojoFailureException {
+        if (runId == null || !runId.matches("[a-zA-Z0-9_-]+")) {
+            throw new MojoFailureException("SK009: generate a fresh conformance run ID before testing");
+        }
+        try {
+            var expected = ContractCases.expected(library, tests, build, required);
+            var events = reports(expected, build, start, runId);
+            Path directory = build.resolve("kernel-conformance/proof").resolve(runId);
+            if (!Files.isDirectory(directory, LinkOption.NOFOLLOW_LINKS)) {
+                throw new MojoFailureException("SK009: run the Kernel contract listener in this invocation");
+            }
+            try (var files = Files.list(directory)) {
+                if (files.count() != expected.size()) {
+                    throw new MojoFailureException("SK009: incomplete or duplicate Kernel proof; run each contract suite once");
                 }
             }
+            // Same framing as ContractListener. The test JVM cannot choose which outcomes are expected.
+            String inputs = "SK009-v1\n" + runId + "\n" + build.toRealPath() + "\n" + fingerprint(build.resolve("classes"))
+                    + "\n" + fingerprint(tests) + "\n" + fingerprint(library) + "\n";
+            for (String test : expected.keySet()) {
+                Path file = directory.resolve(test + ".sha256");
+                String digest = HexFormat.of().formatHex(sha256().digest((inputs + events.get(test)).getBytes(UTF_8)));
+                if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS) || Files.size(file) != digest.length()
+                        || Files.getLastModifiedTime(file).toInstant().isBefore(start) || !digest.equals(Files.readString(file))) {
+                    throw new MojoFailureException("SK009: stale or mismatched JUnit evidence; rerun " + test + " unchanged");
+                }
+            }
+            return expected.values().stream().mapToInt(Map::size).sum();
+        } catch (IOException | RuntimeException e) {
+            throw new MojoFailureException("SK009: invalid contract proof; rebuild and run all required suites", e);
         }
-        if (!missing.isEmpty() || expected.isEmpty()) {
-            throw new MojoFailureException("SK009: implement the required Kernel test contracts: "
-                    + (missing.isEmpty() ? "no contract cases found" : missing));
-        }
-        var passed = new HashSet<String>();
+    }
+
+    private static Map<String, StringBuilder> reports(Map<String, Map<String, ContractCases.Case>> expected,
+            Path build, Instant start, String runId) throws IOException, MojoFailureException {
+        var events = new HashMap<String, StringBuilder>();
         for (String directory : Set.of("surefire-reports", "failsafe-reports")) {
             Path reports = build.resolve(directory);
             if (!Files.isDirectory(reports)) continue;
             try (var files = Files.newDirectoryStream(reports, "TEST-*.xml")) {
-                for (var report : files) {
-                    if (!Files.getLastModifiedTime(report).toInstant().isBefore(start)) check(report, expected, passed);
+                for (Path file : files) {
+                    if (Files.getLastModifiedTime(file).toInstant().isBefore(start)) continue;
+                    Element suite = parse(file);
+                    var results = suite.getElementsByTagName("testcase");
+                    String test = suite.getAttribute("name");
+                    if (runId == null && results.getLength() > 0) test = ((Element) results.item(0)).getAttribute("classname");
+                    for (int i = 0; i < results.getLength(); i++) {
+                        String name = ((Element) results.item(i)).getAttribute("classname");
+                        if (expected.containsKey(name) && !name.equals(test)) {
+                            throw new MojoFailureException("SK009: wrong test suite for " + name);
+                        }
+                    }
+                    if (!expected.containsKey(test)) continue;
+                    if (events.containsKey(test)) throw new MojoFailureException("SK009: duplicate report for " + test);
+                    if (runId != null && (!file.getFileName().toString().equals("TEST-" + test + ".xml")
+                            || !suite.getAttribute("tests").equals(Integer.toString(results.getLength()))
+                            || !suite.getAttribute("failures").equals("0") || !suite.getAttribute("errors").equals("0")
+                            || !suite.getAttribute("skipped").equals("0") || !current(suite, runId, build))) {
+                        throw new MojoFailureException("SK009: require one current passing report for " + test);
+                    }
+                    events.put(test, check(suite, test, expected.get(test)));
                 }
             }
         }
-        expected.removeAll(passed);
-        if (!expected.isEmpty()) throw new MojoFailureException("SK009: missing current passing contract tests: " + expected);
+        for (String test : expected.keySet()) {
+            if (!events.containsKey(test)) throw new MojoFailureException("SK009: run the missing contract suite " + test);
+        }
+        return events;
     }
 
-    private static void collect(Path root, ZipFile jar, String name, String test, Set<String> missing,
-            Set<String> expected) throws IOException, MojoFailureException {
-        if (name == null || !name.startsWith(PACKAGE) || !name.endsWith("Contract")) return;
-        String path = name + ".class";
-        if (jar != null && jar.getEntry(path) == null || jar == null && !Files.isRegularFile(root.resolve(path))) {
-            throw new MojoFailureException("SK009: missing shared contract " + name);
+    private static StringBuilder check(Element suite, String test, Map<String, ContractCases.Case> cases)
+            throws MojoFailureException {
+        var events = new StringBuilder();
+        var passed = new HashSet<String>();
+        var results = suite.getElementsByTagName("testcase");
+        for (int i = 0; i < results.getLength(); i++) {
+            var result = (Element) results.item(i);
+            String name = result.getAttribute("name");
+            var item = cases.get(name);
+            if (item == null) {
+                // Implementation-specific tests may coexist with the inherited contract.
+                String method = name.split("[\\[(]", 2)[0];
+                if (cases.containsKey(method) || cases.containsKey(method + "()[1]")) {
+                    throw new MojoFailureException("SK009: unexpected contract case in " + test);
+                }
+                continue;
+            }
+            if (result.getParentNode() != suite || result.hasAttribute("status") || !test.equals(result.getAttribute("classname"))
+                    || !passed.add(name) || item.previous() != null && !passed.contains(item.previous())) {
+                throw new MojoFailureException("SK009: duplicate, reordered or mismatched " + test + "#" + name);
+            }
+            for (var child = result.getFirstChild(); child != null; child = child.getNextSibling()) {
+                if (child instanceof Element && !Set.of("system-out", "system-err").contains(child.getNodeName())) {
+                    throw new MojoFailureException("SK009: require a passing " + test + "#" + name);
+                }
+            }
+            events.append(item.events());
         }
-        var type = new ClassNode();
-        try (var in = jar == null ? Files.newInputStream(root.resolve(path)) : jar.getInputStream(jar.getEntry(path))) {
-            new ClassReader(in).accept(type, ClassReader.SKIP_CODE);
+        for (String name : cases.keySet()) {
+            if (!passed.contains(name)) throw new MojoFailureException("SK009: run missing case " + test + "#" + name);
         }
-        missing.remove(name.substring(PACKAGE.length()));
-        for (var method : type.methods) {
-            if (method.visibleAnnotations != null && method.visibleAnnotations.stream().anyMatch(a ->
-                    a.desc.equals("Lorg/junit/jupiter/api/Test;") || a.desc.equals("Lorg/junit/jupiter/api/TestFactory;"))) {
-                expected.add(test + "#" + method.name);
+        return events;
+    }
+
+    private static boolean current(Element suite, String runId, Path build) throws IOException {
+        var required = Map.of("kernel.conformance.runId", runId, "user.dir", build.toRealPath().getParent().toString());
+        var found = new HashSet<String>();
+        var properties = suite.getElementsByTagName("property");
+        for (int i = 0; i < properties.getLength(); i++) {
+            var property = (Element) properties.item(i);
+            String key = property.getAttribute("name");
+            if (required.containsKey(key) && (!found.add(key) || !required.get(key).equals(property.getAttribute("value")))) {
+                return false;
             }
         }
-        for (String parent : type.interfaces) collect(root, jar, parent, test, missing, expected);
+        return found.size() == required.size();
     }
 
-    private static void check(Path report, Set<String> expected, Set<String> passed)
-            throws MojoFailureException, IOException {
+    private static Element parse(Path report) throws IOException, MojoFailureException {
         try {
             var factory = DocumentBuilderFactory.newDefaultInstance();
             factory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
-            var cases = factory.newDocumentBuilder().parse(report.toFile()).getElementsByTagName("testcase");
-            for (int i = 0; i < cases.getLength(); i++) {
-                var item = (Element) cases.item(i);
-                String key = item.getAttribute("classname") + "#" + item.getAttribute("name").replaceFirst("\\(\\)\\[\\d+\\]$", "");
-                if (!expected.contains(key)) continue;
-                for (String status : Set.of("failure", "error", "skipped")) {
-                    if (item.getElementsByTagName(status).getLength() != 0) {
-                        throw new MojoFailureException("SK009: " + status + " in " + key);
-                    }
-                }
-                passed.add(key);
-            }
+            var parser = factory.newDocumentBuilder();
+            parser.setErrorHandler(new org.xml.sax.helpers.DefaultHandler());
+            var suite = parser.parse(report.toFile()).getDocumentElement();
+            if (!suite.getTagName().equals("testsuite")) throw new MojoFailureException("SK009: invalid test suite");
+            return suite;
         } catch (ParserConfigurationException | SAXException e) {
-            throw new MojoFailureException("SK009: invalid test report " + report, e);
+            throw new MojoFailureException("SK009: regenerate malformed Maven test reports");
+        }
+    }
+
+    static String fingerprint(Path root) throws IOException {
+        var digest = sha256();
+        try (var files = Files.walk(root)) {
+            for (Path path : files.filter(Files::isRegularFile).sorted().toList()) {
+                digest.update(root.relativize(path).toString().getBytes(UTF_8));
+                digest.update((byte) 0);
+                digest.update(sha256().digest(Files.readAllBytes(path)));
+            }
+        }
+        return HexFormat.of().formatHex(digest.digest());
+    }
+
+    private static MessageDigest sha256() {
+        try {
+            return MessageDigest.getInstance("SHA-256");
+        } catch (NoSuchAlgorithmException e) {
+            throw new AssertionError(e);
         }
     }
 }

@@ -3,6 +3,7 @@ package io.github.gmcnicol.ledgerling;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import java.net.URI;
+import io.github.gmcnicol.kernel.contract.HttpRouteContract;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
@@ -45,7 +46,8 @@ import org.testcontainers.utility.DockerImageName;
 @Testcontainers
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = "management.server.port=0")
 @Import(ApplicationBootTests.TestUsers.class)
-class ApplicationBootTests {
+@HttpRouteContract.Covers({"GET /presentation/ledgerling", "POST /presentation/intents/{offerId}"})
+class ApplicationBootTests implements HttpRouteContract {
 
     @Container
     static final PostgreSQLContainer postgres = new PostgreSQLContainer(DockerImageName.parse("postgres:18-alpine"))
@@ -69,11 +71,11 @@ class ApplicationBootTests {
     @Autowired LedgerlingFilingQueries filings;
     @Autowired Kernel kernel;
 
-    @Test
-    void authenticatedHttpPresentationAcceptsGeneratedCandidate() throws Exception {
+    @Override public void exerciseRoutes(Probe probe) throws Exception {
         Instant dueAt = Instant.parse("2042-08-15T09:00:00Z");
-        new JdbcTemplate(new DriverManagerDataSource(
-                postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword())).update("""
+        var owner = new JdbcTemplate(new DriverManagerDataSource(
+                postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword()));
+        owner.update("""
                 INSERT INTO ledger_filing_projection
                     (tenant_id, filing_id, request_id, client_reference, filing_due_at,
                      records_outstanding, preparation_started)
@@ -83,14 +85,13 @@ class ApplicationBootTests {
         var snapshot = kernel.evaluate(new TypedProjectedState<>("tenant-http",
                 new TypedSubject<>(FilingId.TYPE, projection.filingId()), 1,
                 FilingProjection.TYPE, projection), dueAt);
-        var client = HttpClient.newHttpClient();
+        Runnable noIntent = () -> assertThat(owner.queryForObject(
+                "select count(*) from kernel.typed_intent where tenant_id = 'tenant-http'", Integer.class)).isZero();
         URI page = URI.create("http://localhost:" + serverPort
                 + "/presentation/ledgerling?snapshotId=" + snapshot.id());
 
-        assertThat(client.send(HttpRequest.newBuilder(page).build(), HttpResponse.BodyHandlers.ofString())
-                .statusCode()).isEqualTo(401);
-        var rendered = client.send(HttpRequest.newBuilder(page).header("Authorization", basic("accountant"))
-                .build(), HttpResponse.BodyHandlers.ofString());
+        var rendered = probe.send(HttpRequest.newBuilder(page).header("Authorization", basic("accountant"))
+                .build(), noIntent);
         assertThat(rendered.statusCode()).isEqualTo(200);
         var match = Pattern.compile("/presentation/intents/([0-9a-f-]{36})").matcher(rendered.body());
         assertThat(match.find()).isTrue();
@@ -102,14 +103,20 @@ class ApplicationBootTests {
                 "payloadType", RecordRecordsReceivedCandidateV1.TYPE.qualifiedName(),
                 "payloadVersion", "1",
                 "receivedAt", dueAt.plusSeconds(1).toString()));
-        var accepted = client.send(HttpRequest.newBuilder(
+        var accepted = probe.send(HttpRequest.newBuilder(
                         URI.create("http://localhost:" + serverPort + "/presentation/intents/" + offer))
                 .header("Authorization", basic("accountant"))
                 .header("Content-Type", "application/x-www-form-urlencoded")
-                .POST(HttpRequest.BodyPublishers.ofString(form)).build(), HttpResponse.BodyHandlers.ofString());
+                .POST(HttpRequest.BodyPublishers.ofString(form)).build(), noIntent);
 
         assertThat(accepted.statusCode()).isEqualTo(200);
         assertThat(accepted.body()).contains(intent.toString());
+        assertThat(owner.queryForObject("""
+                select count(*) from kernel.typed_intent i join kernel.typed_action_offer o
+                  on o.id = i.action_offer_id and o.tenant_id = i.tenant_id
+                where i.id = ? and o.id = ? and i.tenant_id = 'tenant-http'
+                  and o.principal_type = 'Staff' and o.principal_id = 'accountant'
+                """, Integer.class, intent, offer)).isOne();
     }
 
     @Test

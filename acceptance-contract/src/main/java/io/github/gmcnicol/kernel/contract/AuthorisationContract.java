@@ -114,6 +114,8 @@ public interface AuthorisationContract<P> extends AuthorisedDisclosureContract<P
         }
     }
 
+    @ContractListener.Cases({"ABSENT", "VERSION", "EXPIRED", "HISTORICAL_TIME", "FUTURE_TIME", "STALE_REVISION",
+            "BLANK_REVISION", "TENANT", "PRINCIPAL", "RESOURCE", "RESOURCE_TYPE", "DUPLICATE", "FORGED_DESCRIPTOR", "FAILURE"})
     @org.junit.jupiter.api.TestFactory default java.util.stream.Stream<org.junit.jupiter.api.DynamicTest> malformedReadAuthorityFailsClosed() {
         return java.util.Arrays.stream(EffectiveCapabilityContract.Corruption.values()).map(corruption ->
                 org.junit.jupiter.api.DynamicTest.dynamicTest(corruption.name(), () -> {

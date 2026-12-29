@@ -1,227 +1,359 @@
 package io.github.gmcnicol.taxi;
 
+import static io.github.gmcnicol.taxi.OperationInventory.*;
+import static org.objectweb.asm.Opcodes.*;
+
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.ArrayDeque;
-import java.util.ArrayList;
-import java.util.HashMap;
-import java.util.HashSet;
-import java.util.List;
-import java.util.Map;
-import java.util.Properties;
-import java.util.Set;
-import java.util.TreeSet;
+import java.util.*;
 import org.apache.maven.plugin.MojoFailureException;
-import org.objectweb.asm.ClassReader;
-import org.objectweb.asm.Handle;
-import org.objectweb.asm.Opcodes;
-import org.objectweb.asm.tree.ClassNode;
-import org.objectweb.asm.tree.FieldInsnNode;
-import org.objectweb.asm.tree.InvokeDynamicInsnNode;
-import org.objectweb.asm.tree.LdcInsnNode;
-import org.objectweb.asm.tree.LineNumberNode;
-import org.objectweb.asm.tree.MethodInsnNode;
-import org.objectweb.asm.tree.MethodNode;
+import org.objectweb.asm.Type;
+import org.objectweb.asm.tree.*;
 
-/** Inspect compiled operations, including lambda bodies, without loading Application classes into Maven. */
+/** Match the Semantic Index to actual factories, implementations and uses, never to source or bean names. */
 final class ApplicationChecks {
-    private static final String KERNEL = "io/github/gmcnicol/kernel/";
-    private static final String ACTION = KERNEL + "application/ActionType";
-    private static final String DATA = KERNEL + "application/ApplicationWorkflowData";
-    private static final String PROJECTOR = KERNEL + "semanticpack/TypedEventProjector";
+    private static final String ACTION = APP + "ActionType";
+    private static final String DATA = APP + "ApplicationWorkflowData";
+    private static final String PAYLOAD = APP + "TypedCandidatePayload";
+    private static final String OFFER = APP + "TypedActionOffer";
+    private static final Map<String, String> FACTORIES = Map.of(
+            "bindProjector", PACK + "TypedEventProjector", "bindHandler", PACK + "TypedIntentHandler",
+            "bindApplicability", PACK + "TypedApplicabilityPolicy", "bind", PACK + "TypedFactDerivation");
+    private static final Map<String, String> IMPLEMENTATIONS = Map.of(
+            "project", FACTORIES.get("bindProjector"), "handle", FACTORIES.get("bindHandler"),
+            "isApplicable", FACTORIES.get("bindApplicability"), "derive", FACTORIES.get("bind"));
+
+    record Action(String name, String projection, String candidate, List<String> events) {}
+    record Role(String kind, String identity, Method implementation) {}
     private final Set<String> slots = new TreeSet<>();
-    private final Set<String> generated = new HashSet<>();
-    private final Map<String, String> actions = new HashMap<>();
-    private final Map<String, List<String>> events = new HashMap<>();
+    private final Set<String> generated = new TreeSet<>();
+    private final Map<String, Action> actions = new HashMap<>();
     private final Map<String, String> types = new HashMap<>();
+    private final Map<String, String> roles = new HashMap<>();
     private final Set<String> contracts = new TreeSet<>();
-    private final Set<String> repositories = new HashSet<>();
-    private final Set<String> workflowAdapters = new HashSet<>();
-    private final Set<String> writers = new HashSet<>();
-    private final Set<String> privateMethods = new HashSet<>();
-    private final Map<String, Set<String>> callers = new HashMap<>();
-    private final Map<String, String> writes = new HashMap<>();
-    private final Map<String, String> reads = new HashMap<>();
-    private final Set<String> endpoints = new HashSet<>();
-    private final Set<String> violations = new TreeSet<>();
+    private final Map<AbstractInsnNode, Role> bindings = new HashMap<>();
+    private final Map<Method, Set<Role>> exclusive = new LinkedHashMap<>();
+    private final Set<String> registered = new HashSet<>();
+    private final boolean indexed;
+    private OperationInventory inventory;
 
     ApplicationChecks(Properties index, String basePackage) {
+        indexed = index.containsKey("format-version");
         for (String key : index.stringPropertyNames()) {
             String value = index.getProperty(key);
             if (key.startsWith("slot.")) slots.add(value);
             if (key.startsWith("generated-content.")) generated.add(value);
             if (key.startsWith("action.")) {
-                contracts.add("TypedKernelBehaviourContract");
                 String[] parts = value.split("\\|", -1);
-                String action = parts[0];
-                int dot = action.lastIndexOf('.');
-                String owner = (basePackage + "." + action.substring(0, dot)).replace('.', '/');
-                actions.put(owner + "." + TaxiJavaGenerator.constantName(action.substring(dot + 1)), action);
-                events.put(action, List.of(parts[3].split(",")));
+                String name = parts[0];
+                int dot = name.lastIndexOf('.');
+                String owner = (basePackage + "." + name.substring(0, dot)).replace('.', '/');
+                actions.put(owner + "." + TaxiJavaGenerator.constantName(name.substring(dot + 1)),
+                        new Action(name, parts[1], parts[2], List.of(parts[3].split(","))));
             }
             if (key.startsWith("type.")) {
                 String[] parts = value.split("\\|", -1);
-                types.put(parts[3].replace('.', '/'), parts[0]);
+                String owner = parts[3].replace('.', '/');
+                types.put(owner, parts[0]);
+                roles.put(owner, parts[1]);
                 if (parts[1].equals("CAPABILITY")) contracts.add("EffectiveCapabilityContract");
             }
         }
+        if (slots.stream().anyMatch(s -> s.startsWith("HANDLER|"))) contracts.add("TypedKernelBehaviourContract");
     }
 
     Set<String> requiredContracts() { return Set.copyOf(contracts); }
 
+    Set<String> protectedRoutes() throws MojoFailureException {
+        return RouteChecks.required(inventory);
+    }
+
     void verify(Path classes) throws IOException, MojoFailureException {
+        verify(classes, null);
+    }
+
+    void verify(Path classes, Path review) throws IOException, MojoFailureException {
+        verify(classes, review, new Properties());
+    }
+
+    void verify(Path classes, Path review, Properties report) throws IOException, MojoFailureException {
+        inventory = new OperationInventory(classes, generated);
+        bindings.clear();
+        exclusive.clear();
+        registered.clear();
         for (String path : generated) {
-            if (!Files.isRegularFile(classes.resolve(path))) violations.add("SK004: missing generated binding " + path);
+            if (!Files.isRegularFile(classes.resolve(path))) inventory.violations.add("SK004: missing generated binding " + path);
         }
-        var application = new ArrayList<ClassNode>();
-        try (var paths = Files.walk(classes)) {
-            for (Path file : paths.filter(p -> p.toString().endsWith(".class")).toList()) {
-                var type = new ClassNode();
-                new ClassReader(Files.readAllBytes(file)).accept(type, ClassReader.SKIP_FRAMES);
-                if (generated.contains(type.name + ".class")) continue;
-                application.add(type);
-                if (type.interfaces.contains(DATA)) workflowAdapters.add(type.name);
-                if (type.interfaces.stream().anyMatch(i -> i.startsWith("org/springframework/data/"))) {
-                    repositories.add(type.name);
+        for (var type : inventory.classes.values()) {
+            if ((type.access & (ACC_INTERFACE | ACC_ABSTRACT)) != 0) continue;
+            if (FACTORIES.values().stream().anyMatch(slot -> inventory.is(type.name, slot))) {
+                inventory.violations.add("SK004: " + type.name.replace('/', '.')
+                        + " implements a slot directly; register the generated descriptor binding");
+            }
+            if (Set.of(APP + "Kernel", APP + "AuthorisedReads", APP + "AuthorisedDisclosures").stream()
+                    .anyMatch(api -> inventory.is(type.name, api))) {
+                inventory.violations.add("SK006: " + type.name.replace('/', '.')
+                        + " replaces a protected boundary; inject the Kernel implementation");
+            }
+        }
+        for (Call call : inventory.calls.values()) inspect(call);
+        for (String slot : slots) {
+            if (!registered.contains(slot)) inventory.violations.add("SK004: missing generated binding for " + slot);
+        }
+        for (Method bean : inventory.beans) {
+            if (FACTORIES.containsValue(bean.result()) && inventory.calls(bean).stream().noneMatch(this::factory)) {
+                inventory.violations.add("SK004: " + bean.display() + " unverified replacement; return a generated slot binding");
+            }
+        }
+        identifyExclusiveRoles();
+        checkTransitions();
+        var persistence = new Persistence(inventory);
+        if (!persistence.technicalShapes.isEmpty()) contracts.add("StorageLifecycleContract");
+        new WriteChecks(inventory, persistence, exclusive).verify(classes, review);
+        new ReleaseChecks(inventory, persistence, roles, exclusive).verify();
+        int number = 0;
+        for (var effect : persistence.effects.values()) {
+            var call = effect.call();
+            String key = "operation." + number++ + ".";
+            report.setProperty(key + "site", call.site());
+            report.setProperty(key + "path", call.caller().display() + inventory.path(call.caller()));
+            report.setProperty(key + "effect", effect.write() ? "write" : "read");
+            report.setProperty(key + "target", effect.table());
+            var identities = new TreeSet<String>();
+            for (var role : exclusive.getOrDefault(call.caller(), Set.of())) {
+                identities.add(role.kind() + ":" + role.identity());
+            }
+            if (persistence.technicalShapes.containsKey(call)) identities.add(persistence.technicalShapes.get(call));
+            report.setProperty(key + "roles", String.join(",", identities));
+        }
+        if (!inventory.violations.isEmpty()) throw new MojoFailureException(String.join("\n", inventory.violations));
+    }
+
+    private boolean factory(Call call) {
+        var target = call.target();
+        return target.owner().equals(ACTION) && target.name().startsWith("bind")
+                || target.owner().equals(PACK + "FactDerivationSlot") && target.name().equals("bind");
+    }
+
+    private void inspect(Call call) {
+        String owner = call.target().owner();
+        String name = call.target().name();
+        if (factory(call)) {
+            bind(call);
+            return;
+        }
+        if (owner.equals(APP + "Kernel")) {
+            if (name.equals("execute")) contracts.add("ExactIntentExecutionContract");
+            if (name.equals("accept") || name.equals("execute")) {
+                contracts.add("TypedKernelBehaviourContract");
+                int input = name.equals("execute") ? 4 : Type.getArgumentTypes(call.target().desc()).length - 1;
+                if (call.reference() || !payload(call.caller(), call.argument(input), new HashSet<>())) {
+                    inventory.violations.add("SK001: " + call.site() + inventory.path(call.caller())
+                            + " requires a traceable Candidate Payload; use the generated Action or registry decoder");
                 }
             }
         }
-        for (var type : application) for (var method : type.methods) inspect(type, method);
-        for (String slot : slots) violations.add("SK004: missing generated binding for " + slot);
+        if (owner.equals(APP + "AuthorisedReads")) contracts.add("AuthorisationContract");
+        if (owner.equals(APP + "AuthorisedDisclosures")) contracts.add("AuthorisedDisclosureContract");
+        if (IMPLEMENTATIONS.containsKey(name) && inventory.is(owner, IMPLEMENTATIONS.get(name))
+                || inventory.is(owner, DATA) && workflowWrite(call.target())) {
+            String rule = name.equals("isApplicable") || name.equals("derive") ? "SK004" : "SK001";
+            inventory.violations.add(rule + ": " + call.site() + inventory.path(call.caller())
+                    + " directly; use Kernel evaluation and execution");
+        }
+        if (owner.equals(OFFER) && name.equals("<init>") || owner.equals(ACTION) && name.equals("<init>")
+                || owner.equals(APP + "TypedEvaluationSnapshot") && name.equals("applicableActions")) {
+            inventory.violations.add("SK004: " + call.site() + " independently supplies eligibility; display authorised Action Offers");
+        }
+        if (owner.equals(ACTION) && name.equals("candidate") || owner.equals(PAYLOAD) && name.equals("<init>")) {
+            var action = action(!call.instance() ? Set.of() : call.inputs().get(owner.equals(ACTION) ? 0 : 1));
+            boolean valid = action != null && slots.contains("HANDLER|" + action.name())
+                    && slots.contains("APPLICABILITY|" + action.name());
+            if (valid) {
+                for (var node : call.argument(owner.equals(ACTION) ? 0 : 1)) {
+                    if (!action.candidate().equals(semanticType(call.caller(), node))) valid = false;
+                }
+            }
+            if (!valid) inventory.violations.add("SK004: " + call.site() + " requires a current generated Action and matching Candidate");
+        }
+    }
 
-        // A private helper shared with an ordinary service is not exclusively a projector helper.
+    private boolean payload(Method method, Set<AbstractInsnNode> values, Set<AbstractInsnNode> visiting) {
+        if (values.isEmpty()) return false;
+        for (var value : values) {
+            if (!visiting.add(value)) return false;
+            var producer = inventory.calls.get(value);
+            var parameter = inventory.flows.get(method).parameters.get(value);
+            if (parameter != null) {
+                if (inventory.entry(method) || inventory.callers(method).isEmpty()) return false;
+                for (Call edge : inventory.callers(method)) {
+                    if (parameter >= edge.inputs().size() || !payload(edge.caller(), edge.inputs().get(parameter), visiting)) return false;
+                }
+            } else if (producer != null && !producer.implementations().isEmpty()) {
+                for (var implementation : producer.implementations()) {
+                    var flow = inventory.flows.get(implementation);
+                    if (flow == null || flow.returns.isEmpty()) return false;
+                    for (var result : flow.returns) if (!payload(implementation, flow.operands.get(result).getFirst(), visiting)) return false;
+                }
+            } else if (!(value instanceof TypeInsnNode created && created.desc.equals(PAYLOAD))
+                    && !(producer != null && (producer.target().owner().equals(ACTION) && producer.target().name().equals("candidate")
+                    || producer.target().owner().equals(APP + "SemanticRegistry")
+                    && Set.of("decodeForm", "decodeJson").contains(producer.target().name())))) return false;
+            visiting.remove(value);
+        }
+        return true;
+    }
+
+    private String semanticType(Method method, AbstractInsnNode value) {
+        if (value instanceof TypeInsnNode created) return types.get(created.desc);
+        if (value instanceof FieldInsnNode field) return types.get(Type.getType(field.desc).getInternalName());
+        var producer = inventory.calls.get(value);
+        if (producer != null) return types.get(producer.target().result());
+        Integer index = inventory.flows.get(method).parameters.get(value);
+        if (index == null) return null;
+        if ((inventory.methods.get(method).access & ACC_STATIC) == 0) index--;
+        return index < 0 ? null : types.get(Type.getArgumentTypes(method.desc())[index].getInternalName());
+    }
+
+    private Action action(Set<AbstractInsnNode> values) {
+        if (values.size() != 1 || !(values.iterator().next() instanceof FieldInsnNode field)
+                || field.getOpcode() != GETSTATIC || !field.desc.equals("L" + ACTION + ";")
+                || !generated.contains(field.owner + ".class")) return null;
+        return actions.get(field.owner + "." + field.name);
+    }
+
+    private String descriptor(Set<AbstractInsnNode> values, String fieldName, String role) {
+        if (values.size() != 1 || !(values.iterator().next() instanceof FieldInsnNode field)
+                || field.getOpcode() != GETSTATIC || !field.name.equals(fieldName) || !role.equals(roles.get(field.owner))
+                || !generated.contains(field.owner + ".class")) return null;
+        return types.get(field.owner);
+    }
+
+    private void bind(Call call) {
+        var factory = call.caller();
+        var flow = inventory.flows.get(factory);
+        String name = call.target().name();
+        String kind = name.equals("bind") ? "DERIVATION" : name.substring(4).toUpperCase(Locale.ROOT);
+        boolean projector = kind.equals("PROJECTOR");
+        if (!call.instance() || !factory.result().equals(FACTORIES.get(name)) || flow.returns.isEmpty()
+                || flow.returns.stream().anyMatch(r -> !flow.operands.get(r).getFirst().equals(Set.of(call.instruction())))
+                || (indexed || !inventory.beans.isEmpty()) && !inventory.beans.contains(factory)) {
+            inventory.violations.add("SK004: " + call.site() + " must be returned directly by its registered factory");
+            return;
+        }
+        if (indexed && inventory.annotations(inventory.classes.get(factory.owner()).visibleAnnotations).stream()
+                .noneMatch(a -> a.endsWith("/Configuration;") || a.endsWith("/Component;") || a.endsWith("/SpringBootApplication;"))) {
+            inventory.violations.add("SK006: " + call.site() + " has no observed Spring configuration; register its factory");
+        }
+        if (inventory.conditional(factory)) {
+            inventory.violations.add("SK006: " + call.site() + " conditional slot not guaranteed; register one unconditional implementation");
+        }
+        var receiver = call.inputs().getFirst();
+        Action action = action(receiver);
+        String identity = switch (kind) {
+            case "PROJECTOR" -> descriptor(call.argument(0), "TYPE", "EVENT");
+            case "DERIVATION" -> descriptor(receiver, "DERIVATION", "FACT");
+            default -> action == null ? null : action.name();
+        };
+        if (projector && (action == null || identity == null || !action.events().contains(identity))) {
+            inventory.violations.add("SK004: " + call.site() + " projector does not match generated Action and Event");
+            return;
+        }
+        var callback = call.argument(projector ? 1 : 0);
+        Call reference = callback.size() == 1 ? inventory.calls.get(callback.iterator().next()) : null;
+        if (reference == null || !reference.reference() || reference.implementations().size() != 1
+                || !inventory.privateMethod(reference.implementations().getFirst())) {
+            inventory.violations.add("SK006: " + call.site() + " unresolved or externally callable slot; bind a private callback");
+            return;
+        }
+        if (flow.operands.entrySet().stream().anyMatch(use -> use.getKey() != call.instruction()
+                && use.getKey().getOpcode() != ASTORE && use.getValue().stream().anyMatch(v -> v.contains(reference.instruction())))) {
+            inventory.violations.add("SK001: " + call.site() + " callback escapes its binding; keep it exclusive to Kernel execution");
+        }
+        Method implementation = reference.implementations().getFirst();
+        if (identity == null || !slots.contains(kind + "|" + identity) || !registered.add(kind + "|" + identity)) {
+            inventory.violations.add("SK004: unknown or duplicate " + kind + " binding for " + identity + " in " + call.site());
+            return;
+        }
+        if (action != null) {
+            for (var type : Type.getArgumentTypes(implementation.desc())) {
+                String owner = type.getInternalName();
+                if ("PROJECTION".equals(roles.get(owner)) && !action.projection().equals(types.get(owner))
+                        || "CANDIDATE".equals(roles.get(owner)) && !action.candidate().equals(types.get(owner))) {
+                    inventory.violations.add("SK004: " + implementation.display() + " does not match " + action.name()
+                            + "; bind the generated Projection and Candidate types");
+                }
+            }
+        }
+        bindings.put(reference.instruction(), new Role(kind, identity, implementation));
+    }
+
+    private void checkTransitions() {
+        for (var call : inventory.calls.values()) {
+            if (!call.target().owner().equals(APP + "TypedStateTransition") || !call.target().name().equals("<init>")) continue;
+            var owners = exclusive.getOrDefault(call.caller(), Set.of());
+            if (owners.isEmpty()) inventory.violations.add("SK001: " + call.site() + " outside a bound handler; use Kernel execution");
+            for (var role : owners) {
+                var action = actions.values().stream().filter(a -> a.name().equals(role.identity())).findFirst();
+                if (!role.kind().equals("HANDLER") || action.isEmpty() || call.reference()
+                        || call.argument(0).stream().anyMatch(n -> {
+                            String event = semanticType(call.caller(), n);
+                            return event == null || !action.get().events().contains(event);
+                        }) || call.argument(1).stream().anyMatch(n -> !action.get().projection().equals(semanticType(call.caller(), n)))) {
+                    inventory.violations.add("SK004: " + call.site() + " wrong transition for " + role.identity()
+                            + "; emit its generated Event and resulting Projection");
+                }
+            }
+        }
+    }
+
+    private static boolean workflowWrite(Method method) {
+        return method.name().equals("saveCandidate") && method.desc().equals("(Ljava/lang/String;Ljava/util/UUID;L" + APP
+                + "Subject;L" + PAYLOAD + ";)V") || method.name().equals("discardCandidate")
+                && method.desc().equals("(Ljava/lang/String;Ljava/util/UUID;)V");
+    }
+
+    private static boolean workflowRead(Method method) {
+        return method.name().equals("readState") && method.desc().equals("(Ljava/lang/String;L" + APP
+                + "TypedSubject;L" + APP + "ProjectionType;)Ljava/util/Optional;")
+                || method.name().equals("readCandidate") && method.desc().equals("(Ljava/lang/String;Ljava/util/UUID;L"
+                        + ACTION + ";)Ljava/lang/Object;");
+    }
+
+    /** Propagate a role only if *all* incoming edges are accounted for. A second ordinary caller breaks exclusivity. */
+    private void identifyExclusiveRoles() {
+        for (Method method : inventory.methods.keySet()) {
+            if (!inventory.is(method.owner(), DATA) || inventory.entry(method)
+                    || !workflowWrite(method) && !workflowRead(method)) continue;
+            if (indexed && inventory.annotations(inventory.classes.get(method.owner()).visibleAnnotations).stream()
+                    .noneMatch(a -> a.endsWith("/Component;") || a.endsWith("/Repository;") || a.endsWith("/Service;"))
+                    && inventory.beans.stream().flatMap(bean -> inventory.calls(bean).stream()).noneMatch(c ->
+                            c.target().owner().equals(method.owner()) && c.target().name().equals("<init>"))) continue;
+            exclusive.put(method, Set.of(new Role(method.name(), method.owner(), method)));
+        }
         boolean changed;
         do {
             changed = false;
-            for (var entry : callers.entrySet()) {
-                if (privateMethods.contains(entry.getKey()) && writers.containsAll(entry.getValue())) {
-                    changed |= writers.add(entry.getKey());
+            for (Method method : inventory.methods.keySet()) {
+                if (!inventory.privateMethod(method) || exclusive.containsKey(method) || inventory.entry(method)
+                        || inventory.callers(method).isEmpty()) continue;
+                Set<Role> incoming = new LinkedHashSet<>();
+                for (Call edge : inventory.callers(method)) {
+                    Role bound = bindings.get(edge.instruction());
+                    if (bound != null) incoming.add(bound);
+                    else if (exclusive.containsKey(edge.caller())) incoming.addAll(exclusive.get(edge.caller()));
+                    else { incoming.clear(); break; }
+                }
+                if (!incoming.isEmpty()) {
+                    exclusive.put(method, incoming);
+                    changed = true;
                 }
             }
         } while (changed);
-        writes.forEach((method, site) -> {
-            if (!writers.contains(method)) violations.add("SK002: " + site
-                    + " writes outside a bound Event projector or workflow-data callback; use Kernel execution");
-        });
-        reads.forEach((method, site) -> {
-            if (reachesEndpoint(method)) violations.add("SK003: " + site
-                    + " is reachable from an endpoint without a verified read boundary; use Kernel authorised reads");
-        });
-        if (!violations.isEmpty()) throw new MojoFailureException(String.join("\n", violations));
-    }
-
-    private boolean reachesEndpoint(String method) {
-        var pending = new ArrayDeque<>(List.of(method));
-        var seen = new HashSet<String>();
-        while (!pending.isEmpty()) {
-            var next = pending.remove();
-            if (endpoints.contains(next)) return true;
-            if (seen.add(next)) pending.addAll(callers.getOrDefault(next, Set.of()));
-        }
-        return false;
-    }
-
-    private void inspect(ClassNode type, MethodNode method) {
-        String id = type.name + "." + method.name + method.desc;
-        if ((method.access & Opcodes.ACC_PRIVATE) != 0) privateMethods.add(id);
-        if (type.interfaces.contains(DATA) && candidateWrite(method.name, method.desc)) writers.add(id);
-        if (method.visibleAnnotations != null && method.visibleAnnotations.stream().anyMatch(a ->
-                a.desc.startsWith("Lorg/springframework/web/bind/annotation/") && a.desc.endsWith("Mapping;"))) {
-            endpoints.add(id);
-        }
-        String action = null;
-        String event = null;
-        int line = 0;
-        for (var instruction : method.instructions) {
-            if (instruction instanceof LineNumberNode number) line = number.line;
-            if (instruction instanceof FieldInsnNode field && field.getOpcode() == Opcodes.GETSTATIC
-                    && generated.contains(field.owner + ".class")) {
-                if (field.desc.equals("L" + ACTION + ";")) action = actions.get(field.owner + "." + field.name);
-                if (field.name.equals("TYPE") || field.name.equals("DERIVATION")) event = types.get(field.owner);
-            }
-            if (instruction instanceof MethodInsnNode call) {
-                if (call.owner.equals(ACTION) && call.name.startsWith("bind")) {
-                    switch (call.name) {
-                        case "bindHandler" -> bind("HANDLER", action, id);
-                        case "bindApplicability" -> bind("APPLICABILITY", action, id);
-                        case "bindProjector" -> {
-                            if (action == null || event == null || !events.get(action).contains(event)) {
-                                violations.add("SK004: projector for " + event + " does not match Action " + action + " in " + id);
-                            }
-                            bind("PROJECTOR", event, id);
-                        }
-                        default -> violations.add("SK004: unsupported Action binding at " + id);
-                    }
-                    action = null;
-                    event = null;
-                } else if (call.owner.equals(KERNEL + "semanticpack/FactDerivationSlot") && call.name.equals("bind")) {
-                    bind("DERIVATION", event, id);
-                }
-                if (call.owner.startsWith("org/springframework/jdbc/") && transactionSetup(call)) continue;
-                call(id, line, call.owner, call.name, call.desc);
-            } else if (instruction instanceof InvokeDynamicInsnNode dynamic
-                    && dynamic.bsm.getOwner().equals("java/lang/invoke/LambdaMetafactory")
-                    && dynamic.bsmArgs[1] instanceof Handle target) {
-                if (dynamic.getNext() instanceof MethodInsnNode bind && bind.owner.equals(ACTION)
-                        && bind.name.equals("bindProjector") && target.getOwner().equals(type.name)
-                        && target.getName().startsWith("lambda$") && method.desc.endsWith("L" + PROJECTOR + ";")) {
-                    writers.add(type.name + "." + target.getName() + target.getDesc());
-                } else {
-                    call(id, line, target.getOwner(), target.getName(), target.getDesc());
-                }
-            }
-        }
-    }
-
-    private static boolean transactionSetup(MethodInsnNode call) {
-        if (call.name.equals("execute") && call.getPrevious() instanceof LdcInsnNode literal) {
-            return Set.of("SET LOCAL ROLE kernel_runtime", "SET LOCAL ROLE kernel_worker").contains(literal.cst);
-        }
-        if (call.name.equals("queryForObject")) {
-            for (var arg = call.getPrevious(); arg != null && arg.getOpcode() >= 0; arg = arg.getPrevious()) {
-                if (arg instanceof MethodInsnNode) break;
-                if (arg instanceof LdcInsnNode literal && literal.cst instanceof String sql) {
-                    return sql.equals("SELECT set_config('kernel.tenant_id', ?, true)");
-                }
-            }
-        }
-        return false;
-    }
-
-    private void bind(String kind, String name, String method) {
-        if (!slots.remove(kind + "|" + name)) {
-            violations.add("SK004: unknown or duplicate " + kind + " binding for " + name + " in " + method);
-        }
-    }
-
-    private static boolean candidateWrite(String name, String desc) {
-        return name.equals("saveCandidate") && desc.equals("(Ljava/lang/String;Ljava/util/UUID;L" + KERNEL
-                + "application/Subject;L" + KERNEL + "application/TypedCandidatePayload;)V")
-                || name.equals("discardCandidate") && desc.equals("(Ljava/lang/String;Ljava/util/UUID;)V");
-    }
-
-    private void call(String caller, int line, String owner, String name, String desc) {
-        String site = caller.substring(0, caller.indexOf('(')).replace('/', '.') + ":" + line + " calls "
-                + owner.substring(owner.lastIndexOf('/') + 1) + "." + name;
-        callers.computeIfAbsent(owner + "." + name + desc, ignored -> new HashSet<>()).add(caller);
-        if ((owner.equals(PROJECTOR) && name.equals("project"))
-                || ((owner.equals(DATA) || workflowAdapters.contains(owner)) && candidateWrite(name, desc))) {
-            violations.add("SK001: " + site + " directly; use Kernel execution");
-        }
-        if (owner.equals(KERNEL + "application/Kernel") && name.equals("execute")) contracts.add("ExactIntentExecutionContract");
-        if (owner.equals(KERNEL + "application/AuthorisedReads")) contracts.add("AuthorisationContract");
-        if (owner.equals(KERNEL + "application/AuthorisedDisclosures")) contracts.add("AuthorisedDisclosureContract");
-        boolean jdbc = owner.startsWith("org/springframework/jdbc/") || owner.startsWith("java/sql/");
-        boolean persistence = repositories.contains(owner) || owner.startsWith("org/springframework/data/")
-                || owner.startsWith("jakarta/persistence/") || owner.startsWith("javax/persistence/");
-        if ((jdbc && (name.startsWith("update") || name.equals("batchUpdate")
-                || name.startsWith("execute") && !name.equals("executeQuery")))
-                || (persistence && name.matches("(save|delete|remove|persist|merge|executeUpdate|insert).*"))) {
-            writes.put(caller, site);
-        } else if ((jdbc && (name.startsWith("query") || name.equals("executeQuery")))
-                || (persistence && name.matches("(find|get|read|search|count|exists).*"))) {
-            reads.put(caller, site);
+        for (Role role : bindings.values()) {
+            if (!exclusive.containsKey(role.implementation())) inventory.violations.add("SK001: " + role.implementation().display()
+                    + " has another caller outside " + role.kind() + " " + role.identity() + "; use Kernel execution");
         }
     }
 }

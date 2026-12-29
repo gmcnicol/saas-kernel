@@ -1,0 +1,216 @@
+package io.github.gmcnicol.taxi;
+
+import static org.objectweb.asm.Opcodes.*;
+
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.*;
+import java.util.function.Predicate;
+import org.objectweb.asm.ClassReader;
+import org.objectweb.asm.Handle;
+import org.objectweb.asm.Type;
+import org.objectweb.asm.tree.*;
+
+/** Closed world: Application classes, javac lambda targets and observed Spring entry points. */
+final class OperationInventory {
+    static final String APP = "io/github/gmcnicol/kernel/application/";
+    static final String PACK = "io/github/gmcnicol/kernel/semanticpack/";
+    static final String SPRING = "org/springframework/";
+    static final String BEAN = "L" + SPRING + "context/annotation/Bean;";
+
+    record Method(String owner, String name, String desc) {
+        String display() { return owner.replace('/', '.') + "." + name; }
+        String result() { return Type.getReturnType(desc).getInternalName(); }
+    }
+
+    record Call(Method caller, int line, AbstractInsnNode instruction, Method target,
+                List<Set<AbstractInsnNode>> inputs, List<Method> implementations) {
+        boolean reference() { return instruction instanceof InvokeDynamicInsnNode; }
+        boolean instance() { return !reference() && instruction.getOpcode() != INVOKESTATIC; }
+        Set<AbstractInsnNode> argument(int n) {
+            int index = (instance() ? 1 : 0) + n;
+            return inputs.size() > index ? inputs.get(index) : Set.of();
+        }
+        String location() { return caller.display() + ":" + line; }
+        String site() {
+            return location() + " calls " + target.owner.substring(target.owner.lastIndexOf('/') + 1) + "." + target.name;
+        }
+    }
+
+    final Map<String, ClassNode> classes = new LinkedHashMap<>();
+    final Map<Method, MethodNode> methods = new LinkedHashMap<>();
+    final Map<Method, BytecodeFlow> flows = new LinkedHashMap<>();
+    final Map<AbstractInsnNode, Call> calls = new LinkedHashMap<>();
+    final Map<Method, List<Call>> callers = new HashMap<>();
+    final Map<Method, List<Call>> outgoing = new HashMap<>();
+    final Set<Method> routes = new LinkedHashSet<>();
+    final Set<Method> jobs = new LinkedHashSet<>();
+    final Set<Method> beans = new LinkedHashSet<>();
+    final Set<String> violations = new TreeSet<>();
+    private final Map<String, Set<String>> ancestry = new HashMap<>();
+
+    OperationInventory(Path directory, Set<String> generated) throws IOException {
+        try (var paths = Files.walk(directory)) {
+            for (Path file : paths.filter(p -> p.toString().endsWith(".class")).sorted().toList()) {
+                var type = new ClassNode();
+                new ClassReader(Files.readAllBytes(file)).accept(type, ClassReader.SKIP_FRAMES);
+                if (generated.contains(type.name + ".class")) continue;
+                classes.put(type.name, type);
+                for (var method : type.methods) methods.put(new Method(type.name, method.name, method.desc), method);
+            }
+        }
+        methods.forEach(this::inspect);
+        for (var call : calls.values()) {
+            if (dynamicDispatch(call.target)) violations.add("SK006: " + call.site() + path(call.caller)
+                    + " has unresolved dispatch or registration; bind a fixed inspected implementation");
+        }
+    }
+
+    Set<String> ancestors(String name) {
+        return ancestry.computeIfAbsent(name, root -> {
+            var found = new LinkedHashSet<String>();
+            var queue = new ArrayDeque<>(List.of(root));
+            while (!queue.isEmpty()) {
+                var next = queue.remove();
+                if (!found.add(next)) continue;
+                ClassNode type = classes.get(next);
+                if (type == null) continue;
+                queue.addAll(type.interfaces);
+                if (type.superName != null) queue.add(type.superName);
+            }
+            return found;
+        });
+    }
+
+    boolean is(String owner, String parent) { return ancestors(owner).contains(parent); }
+    boolean entry(Method method) { return routes.contains(method) || jobs.contains(method) || beans.contains(method); }
+    boolean privateMethod(Method method) { return (methods.get(method).access & ACC_PRIVATE) != 0; }
+    List<Call> callers(Method method) { return callers.getOrDefault(method, List.of()); }
+    List<Call> calls(Method method) { return outgoing.getOrDefault(method, List.of()); }
+
+    private void inspect(Method id, MethodNode method) {
+        for (String parent : ancestors(id.owner)) {
+            var declaration = methods.get(new Method(parent, id.name, id.desc));
+            if (declaration == null) continue;
+            for (String annotation : annotations(declaration.visibleAnnotations)) {
+                if (annotation.startsWith("L" + SPRING + "web/bind/annotation/")
+                        && (annotation.endsWith("Mapping;") || annotation.endsWith("ExceptionHandler;"))
+                        || annotation.endsWith("/MessageMapping;") || annotation.endsWith("/QueryMapping;")
+                        || annotation.endsWith("/MutationMapping;") || annotation.endsWith("/SchemaMapping;")) routes.add(id);
+                if (annotation.equals(BEAN)) beans.add(id);
+                if (annotation.matches(".*/(Scheduled|Schedules|Async|EventListener|TransactionalEventListener|"
+                        + "KafkaListener|RabbitListener|JmsListener|PostConstruct);")) jobs.add(id);
+            }
+        }
+        if (id.name.equals("run") && (is(id.owner, "java/lang/Runnable") || is(id.owner, SPRING + "boot/ApplicationRunner")
+                || is(id.owner, SPRING + "boot/CommandLineRunner")) || id.name.equals("onApplicationEvent")
+                && is(id.owner, SPRING + "context/ApplicationListener")) jobs.add(id);
+        BytecodeFlow flow;
+        try {
+            flow = new BytecodeFlow(method);
+        } catch (IllegalArgumentException | IndexOutOfBoundsException | NoSuchElementException unsupported) {
+            violations.add("SK006: " + id.display() + " has unsupported bytecode; use a statically traceable Java method");
+            return;
+        }
+        flows.put(id, flow);
+        int line = 0;
+        for (var node : method.instructions) {
+            if (node instanceof LineNumberNode number) line = number.line;
+            Method target;
+            boolean virtual;
+            if (node instanceof MethodInsnNode call) {
+                target = new Method(call.owner, call.name, call.desc);
+                virtual = call.getOpcode() == INVOKEVIRTUAL || call.getOpcode() == INVOKEINTERFACE;
+            } else if (node instanceof InvokeDynamicInsnNode dynamic) {
+                var bootstrap = dynamic.bsm.getOwner();
+                if (Set.of("java/lang/invoke/StringConcatFactory", "java/lang/runtime/ObjectMethods",
+                        "java/lang/runtime/SwitchBootstraps").contains(bootstrap)) continue;
+                if (!bootstrap.equals("java/lang/invoke/LambdaMetafactory") || dynamic.bsmArgs.length < 2
+                        || !(dynamic.bsmArgs[1] instanceof Handle handle)) {
+                    violations.add("SK006: " + id.display() + ":" + line + " unresolved bootstrap; use an explicit callback");
+                    continue;
+                }
+                target = new Method(handle.getOwner(), handle.getName(), handle.getDesc());
+                virtual = handle.getTag() == H_INVOKEVIRTUAL || handle.getTag() == H_INVOKEINTERFACE;
+            } else continue;
+            if (!flow.operands.containsKey(node)) continue;
+            var call = new Call(id, line, node, target, flow.operands.get(node), implementations(target, virtual));
+            calls.put(node, call);
+            outgoing.computeIfAbsent(id, ignored -> new ArrayList<>()).add(call);
+            for (var impl : call.implementations) callers.computeIfAbsent(impl, ignored -> new ArrayList<>()).add(call);
+        }
+    }
+
+    private List<Method> implementations(Method target, boolean virtual) {
+        if (!classes.containsKey(target.owner)) return List.of();
+        if (!virtual || methods.containsKey(target) && privateMethod(target)) {
+            return methods.containsKey(target) ? List.of(target) : List.of();
+        }
+        var found = new LinkedHashSet<Method>();
+        for (String owner : classes.keySet()) {
+            if (!is(owner, target.owner)) continue;
+            for (String ancestor : ancestors(owner)) {
+                var id = new Method(ancestor, target.name, target.desc);
+                var method = methods.get(id);
+                if (method != null && (method.access & ACC_ABSTRACT) == 0) {
+                    found.add(id);
+                    break;
+                }
+            }
+        }
+        return List.copyOf(found);
+    }
+
+    Set<String> annotations(List<AnnotationNode> declared) {
+        Set<String> found = new LinkedHashSet<>();
+        if (declared == null) return found;
+        var queue = new ArrayDeque<>(declared);
+        while (!queue.isEmpty()) {
+            var annotation = queue.remove();
+            if (!found.add(annotation.desc)) continue;
+            var type = classes.get(Type.getType(annotation.desc).getInternalName());
+            if (type != null && type.visibleAnnotations != null) queue.addAll(type.visibleAnnotations);
+        }
+        return found;
+    }
+
+    boolean conditional(Method method) {
+        Predicate<String> condition = a -> a.endsWith("/Profile;") || a.contains("/Conditional");
+        return annotations(methods.get(method).visibleAnnotations).stream().anyMatch(condition)
+                || annotations(classes.get(method.owner).visibleAnnotations).stream().anyMatch(condition);
+    }
+
+    private static boolean dynamicDispatch(Method target) {
+        String owner = target.owner;
+        String name = target.name;
+        return owner.startsWith("java/lang/reflect/") && Set.of("invoke", "newInstance").contains(name)
+                || owner.equals("java/lang/invoke/MethodHandle") && name.startsWith("invoke")
+                || owner.equals("java/lang/Class") && name.equals("newInstance")
+                || owner.equals("java/lang/reflect/Proxy") && name.equals("newProxyInstance")
+                || owner.equals("java/lang/invoke/MethodHandles$Lookup") && name.startsWith("define")
+                || owner.startsWith("javax/script/") && name.equals("eval")
+                || owner.equals("java/util/ServiceLoader") && name.startsWith("load")
+                || owner.startsWith(SPRING) && (Set.of("registerMapping", "registerBean", "registerSingleton",
+                        "registerBeanDefinition", "registerHandler", "registerRoute", "getBean", "registerFunction",
+                        "registerBeanDefinitionReader", "registerAlias", "registerController", "addHandler").contains(name)
+                        || owner.contains("/RouterFunctions") || owner.contains("/expression/") && name.equals("getValue"))
+                || owner.startsWith("org/apache/ibatis/") || owner.startsWith("org/jooq/")
+                || owner.startsWith("io/r2dbc/") || owner.startsWith(SPRING + "r2dbc/");
+    }
+
+    /** Stable shortest observed caller chain, including the actual implementation behind a reference. */
+    String path(Method from) {
+        var paths = new LinkedHashMap<Method, String>();
+        var queue = new ArrayDeque<>(List.of(from));
+        paths.put(from, "");
+        while (!queue.isEmpty()) {
+            var next = queue.remove();
+            if (entry(next)) return paths.get(next);
+            for (var call : callers(next)) {
+                if (paths.putIfAbsent(call.caller, paths.get(next) + " <- " + call.location()) == null) queue.add(call.caller);
+            }
+        }
+        return "";
+    }
+}
