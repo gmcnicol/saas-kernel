@@ -37,6 +37,9 @@ public final class GenerateMojo extends AbstractMojo {
     @Parameter(defaultValue = "${plugin.version}", readonly = true, required = true)
     private String pluginVersion;
 
+    @Parameter(property = "kernel.conformance", defaultValue = "false")
+    private boolean conformance;
+
     @Parameter
     private List<TaxiImport> imports = List.of();
 
@@ -53,6 +56,7 @@ public final class GenerateMojo extends AbstractMojo {
                         "saas-kernel and saas-kernel-taxi-generator versions must match: "
                                 + runtime.getVersion() + " != " + pluginVersion);
             }
+            if (conformance) ConformanceMojo.requireBinding(project);
             var result = TaxiJavaGenerator.generate(
                     sourceDirectory.toPath(), outputDirectory.toPath(), basePackage, pluginVersion,
                     imports.stream().map(this::resolve).toList());
@@ -62,6 +66,10 @@ public final class GenerateMojo extends AbstractMojo {
             generatedIndex.setDirectory(outputDirectory.getAbsolutePath());
             generatedIndex.addInclude("META-INF/saas-kernel/**");
             project.addResource(generatedIndex);
+            if (conformance) {
+                project.setContextValue(ConformanceMojo.INDEX, new ConformanceMojo.Generation(basePackage,
+                        Files.readAllBytes(outputDirectory.toPath().resolve(ConformanceMojo.INDEX))));
+            }
         } catch (Exception exception) {
             throw new MojoExecutionException(exception.getMessage(), exception);
         }

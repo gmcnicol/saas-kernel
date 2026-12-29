@@ -21,6 +21,7 @@ it does not itself publish or prove registry availability.**
 
 - [Adoption guide](docs/getting-started.md): trusted authentication, ownership, runnable code and egress
 - [Sample source and checks](taxi-generator/src/it/adoption/README.md)
+- [Opt-in Maven conformance checks](docs/taxi-generator.md#opt-in-application-conformance) (reactor builds)
 - Contracts: [capabilities](docs/effective-capabilities.md), [reads](docs/authorised-reads.md),
   [collections](docs/authorised-collections.md), [final sends](docs/fenced-disclosures.md)
 - [Versions and migration](docs/migration-to-typed.md), [generator](docs/taxi-generator.md),
