@@ -12,7 +12,8 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class PromotionTests(RepositoryTest):
-    def candidate(self):
+    def candidate(self, version='0.4.0'):
+        self.versions(version)
         self.assertTrue((ROOT / 'scripts/promote.py').is_file(), 'A promotion interface is required; main must not rebuild')
         for name in ('release.py', 'promote.py'):
             self.write('scripts/' + name, (ROOT / 'scripts' / name).read_bytes())
@@ -80,8 +81,17 @@ else:
         self.assertEqual({path.name: path.read_bytes() for path in self.destination.iterdir()}, original)
         self.assertEqual(release.verify(self.root, self.destination)['sha'], self.build_sha)
         self.assertIn('build_sha=' + self.build_sha, self.output.read_text())
+        self.assertIn('artifacts=saas-kernel saas-kernel-taxi-generator saas-kernel-acceptance-contract\n',
+                      self.output.read_text())
         self.assertNotIn('not-a-real-token', result.stdout + result.stderr)
         self.assertFalse(any((self.root / module / 'target').exists() for module in release.ARTIFACTS.values()))
+
+    def test_legacy_promotion_retains_the_original_two_coordinates(self):
+        self.candidate('0.3.3')
+        result = self.promote()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('artifacts=saas-kernel saas-kernel-taxi-generator\n', self.output.read_text())
+        self.assertEqual(len(release.verify(self.root, self.destination)['files']), 8)
 
     def test_changed_merge_tree_is_not_a_license_to_rebuild_or_publish(self):
         self.candidate()
@@ -97,7 +107,7 @@ else:
 
     def test_substituted_payload_is_rejected_and_main_checkout_is_restored(self):
         self.candidate()
-        (self.directory / 'saas-kernel-taxi-generator-0.2.0-sources.jar').write_bytes(b'substituted')
+        (self.directory / 'saas-kernel-acceptance-contract-0.4.0-sources.jar').write_bytes(b'substituted')
         result = self.promote()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('receipt does not match', result.stderr)

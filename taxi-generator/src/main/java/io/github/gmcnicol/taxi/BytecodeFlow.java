@@ -68,6 +68,10 @@ final class BytecodeFlow {
         for (var node : method.instructions) {
             if (!operands.containsKey(node)) continue;
             if (node.getOpcode() >= IRETURN && node.getOpcode() <= ARETURN) returns.add(node);
+            if (arrayStore(node)) {
+                var inputs = operands.get(node);
+                for (var array : inputs.getFirst()) depend(array, inputs.getLast());
+            }
             if (node instanceof JumpInsnNode && node.getOpcode() != GOTO
                     || node instanceof TableSwitchInsnNode || node instanceof LookupSwitchInsnNode) {
                 var arms = successors(node).stream().map(BytecodeFlow::reachable).toList();
@@ -82,6 +86,10 @@ final class BytecodeFlow {
             }
         }
         before.clear();
+    }
+
+    static boolean arrayStore(AbstractInsnNode node) {
+        return node.getOpcode() >= IASTORE && node.getOpcode() <= SASTORE;
     }
 
     private void parameter(Frame start, int width) {
@@ -179,9 +187,9 @@ final class BytecodeFlow {
             }
             case SWAP -> java.util.Collections.swap(f.slots, f.slots.size() - 1, f.slots.size() - 2);
             case IASTORE, LASTORE, FASTORE, DASTORE, AASTORE, BASTORE, CASTORE, SASTORE -> {
-                var value = f.pop(op == LASTORE || op == DASTORE ? 2 : 1);
-                f.pop(1);
-                for (var array : f.pop(1)) depend(array, value);
+                inputs.add(f.pop(op == LASTORE || op == DASTORE ? 2 : 1));
+                inputs.addFirst(f.pop(1));
+                inputs.addFirst(f.pop(1));
             }
             case GETSTATIC, GETFIELD, PUTFIELD, PUTSTATIC -> {
                 int width = Type.getType(((FieldInsnNode) node).desc).getSize();

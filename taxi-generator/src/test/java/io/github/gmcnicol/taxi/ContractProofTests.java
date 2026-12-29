@@ -57,8 +57,16 @@ class ContractProofTests {
                     }
                 }
                 """);
+        Path http = Files.writeString(work.resolve("HttpRouteContract.java"), """
+                package io.github.gmcnicol.kernel.contract;
+                public interface HttpRouteContract {
+                    @java.lang.annotation.Retention(java.lang.annotation.RetentionPolicy.RUNTIME)
+                    @interface Covers { String[] value(); }
+                    @org.junit.jupiter.api.Test default void checkRoutes() {}
+                }
+                """);
         var javac = ToolProvider.getSystemJavaCompiler();
-        assertEquals(0, javac.run(null, null, null, "-proc:none", "-d", library.toString(), api.toString()));
+        assertEquals(0, javac.run(null, null, null, "-proc:none", "-d", library.toString(), api.toString(), http.toString()));
         Path source = Files.writeString(work.resolve("ConsumerTests.java"), """
                 abstract class Adapter implements io.github.gmcnicol.kernel.contract.RouteContract {}
                 class ConsumerTests extends Adapter {}
@@ -84,6 +92,28 @@ class ContractProofTests {
 
     private void rejected() {
         assertTrue(assertThrows(MojoFailureException.class, this::verify).getMessage().startsWith("SK009:"));
+    }
+
+    @Test void aPassingReportCannotHideAReplacedLiveHandler() throws Exception {
+        fixture("""
+                @io.github.gmcnicol.kernel.contract.HttpRouteContract.Covers("GET /records")
+                class RoutesTests implements io.github.gmcnicol.kernel.contract.HttpRouteContract {}
+                """);
+        Files.writeString(report.resolveSibling("TEST-RoutesTests.xml"), xml.replace("ConsumerTests", "RoutesTests")
+                .replace("tests=\"3\"", "tests=\"1\"").replace("replay", "checkRoutes")
+                .replaceAll("(?m)^.*name=\"access.*$", ""));
+        var required = Set.of("BaseContract", "RouteContract", "HttpRouteContract", "HTTP:GET /records");
+        String mapping = "{GET /records=Records.list()Ljava/lang/String;}";
+        String event = "RoutesTests\tio.github.gmcnicol.kernel.contract.HttpRouteContract#checkRoutes\tmethod\t"
+                + mapping + "\tSUCCESSFUL\n";
+        Path proof = evidence.resolveSibling("RoutesTests.sha256");
+        record(proof, event);
+        assertEquals(List.of("ConsumerTests#access()[1]", "ConsumerTests#access()[2]", "ConsumerTests#replay",
+                "RoutesTests#checkRoutes"), ContractProof.verifiedCases(library, tests, build, start, required, "current", mapping));
+        record(proof, event.replace("Records.list", "Alternate.raw"));
+        var failure = assertThrows(MojoFailureException.class,
+                () -> ContractProof.verifiedCases(library, tests, build, start, required, "current", mapping));
+        assertTrue(failure.getMessage().contains("live registrations"));
     }
 
     @Test void reconcilesEveryOrderedJupiterChildAndTheFactoryOutcome() throws Exception {

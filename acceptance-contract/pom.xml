@@ -10,7 +10,11 @@
     </parent>
     <artifactId>saas-kernel-acceptance-contract</artifactId>
     <name>Kernel Acceptance Contract</name>
-    <properties><maven.deploy.skip>true</maven.deploy.skip></properties>
+    <description>Java 25 Application acceptance contracts and JUnit listener for test scope only.</description>
+    <properties>
+        <maven.compiler.release>25</maven.compiler.release>
+        <maven.deploy.skip>true</maven.deploy.skip>
+    </properties>
     <dependencies>
         <dependency>
             <groupId>io.github.gmcnicol</groupId>
@@ -35,6 +39,18 @@
             <plugin>
                 <groupId>org.codehaus.mojo</groupId>
                 <artifactId>flatten-maven-plugin</artifactId>
+            </plugin>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-source-plugin</artifactId>
+            </plugin>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-javadoc-plugin</artifactId>
+            </plugin>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-antrun-plugin</artifactId>
             </plugin>
         </plugins>
     </build>

@@ -24,7 +24,7 @@ final class ContractCases {
 
     record Case(String method, String previous, String events) {}
 
-    static Map<String, Map<String, Case>> expected(Path library, Path tests, Path build, Set<String> required)
+    static Map<String, Map<String, Case>> expected(Path library, Path tests, Path build, Set<String> required, String mappings)
             throws IOException, MojoFailureException {
         if (!Files.isDirectory(tests)) throw new MojoFailureException("SK009: missing Application test classes");
         var classes = new HashMap<String, ClassNode>();
@@ -54,7 +54,8 @@ final class ContractCases {
                     if (name.startsWith(PACKAGE) && name.endsWith("Contract")) {
                         parent = contract(library, jar, name);
                         missing.remove(name.substring(PACKAGE.length()));
-                        for (var method : parent.methods) add(cases, test, parent.name.replace('/', '.'), method);
+                        String observed = name.equals(PACKAGE + "HttpRouteContract") ? mappings : "";
+                        for (var method : parent.methods) add(cases, test, parent.name.replace('/', '.'), method, observed);
                     } else if (parent != null) {
                         for (var method : parent.methods) {
                             if (method.desc.startsWith("()")) methods.add(method.name);
@@ -119,7 +120,7 @@ final class ContractCases {
         }
     }
 
-    private static void add(Map<String, Case> cases, String test, String owner, MethodNode method)
+    private static void add(Map<String, Case> cases, String test, String owner, MethodNode method, String observed)
             throws MojoFailureException {
         if (method.visibleAnnotations == null) return;
         for (var annotation : method.visibleAnnotations) {
@@ -127,7 +128,7 @@ final class ContractCases {
             if (!factory && !annotation.desc.equals("Lorg/junit/jupiter/api/Test;")) continue;
             String name = method.name;
             String id = test + "\t" + owner + "#" + name + "\t";
-            String finish = id + (factory ? "test-factory" : "method") + "\t\tSUCCESSFUL\n";
+            String finish = id + (factory ? "test-factory" : "method") + "\t" + observed + "\tSUCCESSFUL\n";
             if (!method.desc.startsWith("()") || cases.containsKey(name) || cases.containsKey(name + "()[1]")) {
                 throw new MojoFailureException("SK009: ambiguous contract method " + test + "#" + name);
             }

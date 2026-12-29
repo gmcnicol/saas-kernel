@@ -34,7 +34,8 @@ final class OperationInventory {
         }
         String location() { return caller.display() + ":" + line; }
         String site() {
-            return location() + " calls " + target.owner.substring(target.owner.lastIndexOf('/') + 1) + "." + target.name;
+            String operation = instruction.getOpcode() == PUTFIELD || BytecodeFlow.arrayStore(instruction) ? " mutates " : " calls ";
+            return location() + operation + target.owner.substring(target.owner.lastIndexOf('/') + 1) + "." + target.name;
         }
     }
 
@@ -48,6 +49,8 @@ final class OperationInventory {
     final Set<Method> jobs = new LinkedHashSet<>();
     final Set<Method> beans = new LinkedHashSet<>();
     final Set<String> violations = new TreeSet<>();
+    // The element passed by the library is not among the captured invokedynamic operands.
+    final Map<Call, Set<AbstractInsnNode>> elements = new HashMap<>();
     private final Map<String, Set<String>> ancestry = new HashMap<>();
 
     OperationInventory(Path directory, Set<String> generated) throws IOException {
@@ -62,7 +65,15 @@ final class OperationInventory {
         }
         methods.forEach(this::inspect);
         for (var call : calls.values()) {
-            if (dynamicDispatch(call.target)) violations.add("SK006: " + call.site() + path(call.caller)
+            if (call.instance() && call.target.name.matches("forEach|forEachOrdered|ifPresent|ifPresentOrElse|map|flatMap|filter|peek|anyMatch|allMatch|noneMatch")) {
+                for (var arg : call.argument(0)) {
+                    var reference = calls.get(arg);
+                    if (reference != null && reference.reference()) {
+                        elements.computeIfAbsent(reference, ignored -> new LinkedHashSet<>()).addAll(call.inputs.getFirst());
+                    }
+                }
+            }
+            if (ancestors(call.target.owner).stream().anyMatch(owner -> dynamicDispatch(owner, call.target.name))) violations.add("SK006: " + call.site() + path(call.caller)
                     + " has unresolved dispatch or registration; bind a fixed inspected implementation");
         }
     }
@@ -135,7 +146,15 @@ final class OperationInventory {
                 virtual = handle.getTag() == H_INVOKEVIRTUAL || handle.getTag() == H_INVOKEINTERFACE;
             } else continue;
             if (!flow.operands.containsKey(node)) continue;
-            var call = new Call(id, line, node, target, flow.operands.get(node), implementations(target, virtual));
+            var operands = flow.operands.get(node);
+            var implementations = implementations(target, virtual);
+            // An interface from a dependency can still dispatch to a directly allocated Application class.
+            if (virtual && node instanceof MethodInsnNode && !classes.containsKey(target.owner)
+                    && operands.getFirst().size() == 1 && operands.getFirst().iterator().next() instanceof TypeInsnNode type
+                    && type.getOpcode() == NEW && is(type.desc, target.owner)) {
+                implementations = implementations(new Method(type.desc, target.name, target.desc), true);
+            }
+            var call = new Call(id, line, node, target, operands, implementations);
             calls.put(node, call);
             outgoing.computeIfAbsent(id, ignored -> new ArrayList<>()).add(call);
             for (var impl : call.implementations) callers.computeIfAbsent(impl, ignored -> new ArrayList<>()).add(call);
@@ -181,9 +200,18 @@ final class OperationInventory {
                 || annotations(classes.get(method.owner).visibleAnnotations).stream().anyMatch(condition);
     }
 
-    private static boolean dynamicDispatch(Method target) {
-        String owner = target.owner;
-        String name = target.name;
+    boolean unresolved(Call call) {
+        if (call.instance() && call.inputs.getFirst().stream().allMatch(n -> n instanceof InvokeDynamicInsnNode
+                && calls.containsKey(n) && !calls.get(n).implementations.isEmpty())) return false;
+        var declaration = methods.get(call.target);
+        return declaration != null && (declaration.access & ACC_NATIVE) != 0
+                || call.implementations.isEmpty() && ancestors(call.target.owner).stream().anyMatch(owner -> {
+                    var method = methods.get(new Method(owner, call.target.name, call.target.desc));
+                    return method != null && (method.access & ACC_ABSTRACT) != 0;
+                });
+    }
+
+    private static boolean dynamicDispatch(String owner, String name) {
         return owner.startsWith("java/lang/reflect/") && Set.of("invoke", "newInstance").contains(name)
                 || owner.equals("java/lang/invoke/MethodHandle") && name.startsWith("invoke")
                 || owner.equals("java/lang/Class") && name.equals("newInstance")
@@ -193,8 +221,11 @@ final class OperationInventory {
                 || owner.equals("java/util/ServiceLoader") && name.startsWith("load")
                 || owner.startsWith(SPRING) && (Set.of("registerMapping", "registerBean", "registerSingleton",
                         "registerBeanDefinition", "registerHandler", "registerRoute", "getBean", "registerFunction",
-                        "registerBeanDefinitionReader", "registerAlias", "registerController", "addHandler").contains(name)
-                        || owner.contains("/RouterFunctions") || owner.contains("/expression/") && name.equals("getValue"))
+                        "registerBeanDefinitionReader", "registerAlias", "registerController", "addHandler",
+                        "removeBeanDefinition", "addBeanPostProcessor", "registerResolvableDependency", "setBeanClass",
+                        "setInstanceSupplier", "setFactoryMethodName").contains(name)
+                        || owner.contains("/RouterFunctions") || owner.contains("/expression/") && name.equals("getValue")
+                        || owner.startsWith(SPRING + "aop/") && Set.of("getProxy", "addAdvice", "setTarget").contains(name))
                 || owner.startsWith("org/apache/ibatis/") || owner.startsWith("org/jooq/")
                 || owner.startsWith("io/r2dbc/") || owner.startsWith(SPRING + "r2dbc/");
     }

@@ -8,7 +8,7 @@ import re
 import subprocess
 import sys
 
-from release import ROOT, ReleaseError, checkout, external_directory, git, require, verify
+from release import ROOT, ReleaseError, artifacts, checkout, external_directory, git, require, verify
 
 
 def github(*args):
@@ -53,9 +53,9 @@ def promote(directory):
     run = max(eligible, key=lambda item: item['id'])
     require(type(run['id']) is int and run['id'] > 0 and type(run['run_attempt']) is int
             and run['run_attempt'] > 0, 'Invalid build run identity')
-    artifacts = api(prefix + '/actions/runs/' + str(run['id']) + '/artifacts?per_page=100')['artifacts']
+    bundles = api(prefix + '/actions/runs/' + str(run['id']) + '/artifacts?per_page=100')['artifacts']
     pattern = r'kernel-release-([0-9a-f]{40})-' + str(run['run_attempt'])
-    candidates = [artifact for artifact in artifacts if re.fullmatch(pattern, artifact['name'])]
+    candidates = [artifact for artifact in bundles if re.fullmatch(pattern, artifact['name'])]
     require(len(candidates) == 1 and candidates[0]['expired'] is False,
             'Require one unexpired immutable artifact from the successful build attempt')
     artifact = candidates[0]
@@ -82,6 +82,7 @@ def promote(directory):
     if os.environ.get('GITHUB_OUTPUT'):
         with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
             output.write('build_sha=' + build_sha + '\n')
+            output.write('artifacts=' + ' '.join(artifacts(record['version'])) + '\n')
     return {'main_sha': source['sha'], 'build_sha': build_sha, 'tree': source['tree'],
             'build_run_id': run['id'], 'artifact': artifact['name'], 'version': record['version']}
 

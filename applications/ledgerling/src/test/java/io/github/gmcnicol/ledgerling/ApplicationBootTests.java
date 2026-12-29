@@ -71,6 +71,28 @@ class ApplicationBootTests implements HttpRouteContract {
     @Autowired LedgerlingFilingQueries filings;
     @Autowired Kernel kernel;
 
+    @Autowired org.springframework.web.servlet.mvc.method.annotation.RequestMappingHandlerMapping requestMappingHandlerMapping;
+
+    @Override public java.util.List<Registration> registeredRoutes() {
+        var routes = new java.util.ArrayList<Registration>();
+        var origin = LedgerlingPresentationController.class.getProtectionDomain().getCodeSource();
+        requestMappingHandlerMapping.getHandlerMethods().forEach((mapping, handler) -> {
+            if (!origin.equals(handler.getBeanType().getProtectionDomain().getCodeSource())) return;
+            var verbs = mapping.getMethodsCondition().getMethods();
+            assertThat(verbs).as("SK006: specify an HTTP method").isNotEmpty();
+            for (var verb : verbs) {
+                for (String pattern : mapping.getPatternValues()) {
+                    routes.add(new Registration(verb.name(), pattern, handler.getMethod()));
+                }
+            }
+        });
+        return routes;
+    }
+
+    @Override public int applicationPort() { return serverPort; }
+    @Override public String otherTenantAuthorization() { return basic("other-tenant"); }
+    @Override public String otherActorAuthorization() { return basic("other-accountant"); }
+
     @Override public void exerciseRoutes(Probe probe) throws Exception {
         Instant dueAt = Instant.parse("2042-08-15T09:00:00Z");
         var owner = new JdbcTemplate(new DriverManagerDataSource(
@@ -85,8 +107,14 @@ class ApplicationBootTests implements HttpRouteContract {
         var snapshot = kernel.evaluate(new TypedProjectedState<>("tenant-http",
                 new TypedSubject<>(FilingId.TYPE, projection.filingId()), 1,
                 FilingProjection.TYPE, projection), dueAt);
-        Runnable noIntent = () -> assertThat(owner.queryForObject(
-                "select count(*) from kernel.typed_intent where tenant_id = 'tenant-http'", Integer.class)).isZero();
+        Runnable noIntent = () -> {
+            assertThat(owner.queryForObject("select count(*) from kernel.typed_intent", Integer.class)).isZero();
+            assertThat(owner.queryForObject("select count(*) from ledger_filing_change", Integer.class)).isZero();
+            assertThat(owner.queryForObject("""
+                    select records_outstanding and not preparation_started from ledger_filing_projection
+                    where tenant_id = 'tenant-http' and filing_id = 'http-filing'
+                    """, Boolean.class)).isTrue();
+        };
         URI page = URI.create("http://localhost:" + serverPort
                 + "/presentation/ledgerling?snapshotId=" + snapshot.id());
 
@@ -96,6 +124,11 @@ class ApplicationBootTests implements HttpRouteContract {
         var match = Pattern.compile("/presentation/intents/([0-9a-f-]{36})").matcher(rendered.body());
         assertThat(match.find()).isTrue();
         UUID offer = UUID.fromString(match.group(1));
+        assertThat(owner.queryForObject("""
+                select count(*) from kernel.typed_action_offer
+                where id = ? and evaluation_snapshot_id = ? and tenant_id = 'tenant-http'
+                  and principal_type = 'Staff' and principal_id = 'accountant'
+                """, Integer.class, offer, snapshot.id())).isOne();
         UUID intent = UUID.randomUUID();
         String form = form(Map.of(
                 "intentId", intent.toString(),
@@ -235,7 +268,11 @@ class ApplicationBootTests implements HttpRouteContract {
         UserDetailsService users() {
             return new InMemoryUserDetailsManager(User.withUsername("accountant")
                     .password("{noop}test-password")
-                    .roles("TENANT_tenant-http", "PRINCIPAL_Staff").build());
+                    .roles("TENANT_tenant-http", "PRINCIPAL_Staff").build(),
+                    User.withUsername("other-accountant").password("{noop}test-password")
+                            .roles("TENANT_tenant-http", "PRINCIPAL_Staff").build(),
+                    User.withUsername("other-tenant").password("{noop}test-password")
+                            .roles("TENANT_other", "PRINCIPAL_Staff").build());
         }
     }
 }

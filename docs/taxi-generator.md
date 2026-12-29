@@ -40,7 +40,7 @@ respective plugin configurations. Do not set it on the command line.
 </configuration>
 ```
 
-The shared test library is not published. Run a configured example from this
+The [test-only library](adr/0006-test-only-acceptance-library.md) joins the release set from 0.4.0. Check [release availability](releasing.md) before external adoption. Run a configured example from this
 checkout with Java 25, Docker and the [native build prerequisites](getting-started.md):
 
 ```sh

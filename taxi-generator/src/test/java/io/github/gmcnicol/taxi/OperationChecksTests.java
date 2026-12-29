@@ -22,7 +22,7 @@ class OperationChecksTests {
             """;
     private static final String BEAN = """
             package org.springframework.context.annotation;
-            @java.lang.annotation.Retention(java.lang.annotation.RetentionPolicy.RUNTIME) public @interface Bean {}
+            @java.lang.annotation.Retention(java.lang.annotation.RetentionPolicy.RUNTIME) public @interface Bean { String[] name() default {}; boolean autowireCandidate() default true; }
             """;
     private static final String MAPPED = """
             import org.springframework.web.bind.annotation.GetMapping;
@@ -40,6 +40,10 @@ class OperationChecksTests {
                 """;
         var one = verify(source.formatted("\"/records/{key}\""));
         assertEquals(java.util.Set.of("HTTP:GET /records/{key}"), one.protectedRoutes());
+        assertEquals(java.util.Map.of(
+                "GET /plain", "View.plain()Ljava/lang/String;",
+                "GET /records/{key}", "View.view(Lio/github/gmcnicol/kernel/application/Kernel;)Ljava/lang/Object;"),
+                one.httpRegistrations());
         var many = verify(source.formatted("\"/first\", \"/second\""));
         var failure = assertThrows(MojoFailureException.class, many::protectedRoutes);
         assertTrue(failure.getMessage().startsWith("SK006:") && failure.getMessage().contains("View.view"));
@@ -289,8 +293,253 @@ class OperationChecksTests {
         verify(adapter.formatted("", ""));
         String history = failure(adapter.formatted("statement.executeUpdate(\"insert into history values (1)\");", ""));
         assertTrue(history.contains("SK002: Store.saveCandidate") && history.contains("writes history"), history);
+        String unpaired = failure(adapter.formatted("", "").replace("delete from pending", "delete from other"));
+        assertTrue(unpaired.contains("Store.saveCandidate") && unpaired.contains("Store.discardCandidate"), unpaired);
+        String call = failure(adapter.formatted("", "").replace("values (?,?,?)", "values (?,?,run_work(?))"));
+        assertTrue(call.contains("SK006:") && call.contains("Store.saveCandidate"), call);
         String seed = failure(adapter.formatted("", "statement.executeUpdate(\"insert into defaults values (1)\");"));
         assertTrue(seed.contains("SK002: Store.readCandidate"), seed);
+    }
+
+    @Test void unknownJobDispatchIsNotAnInspectedImplementation() throws Exception {
+        String source = """
+                interface Work { void apply(); }
+                class Worker implements Runnable {
+                    Work job;
+                    public void run() { job.apply(); }
+                }
+                """;
+        verify(source + "class Fixed implements Work { public void apply() {} }");
+        String unknown = failure(source);
+        assertTrue(unknown.contains("SK006:") && unknown.contains("Work.apply") && unknown.contains("Worker.run"), unknown);
+        String callback = """
+                class Worker implements Runnable {
+                    Runnable supplied;
+                    public void run() { Runnable task = %s; task.run(); }
+                }
+                class Fixed implements Runnable { public void run() {} }
+                """;
+        verify(callback.formatted("new Fixed()"));
+        assertTrue(failure(callback.formatted("supplied")).contains("Runnable.run"));
+    }
+
+    @Test void beanPostProcessorsMustNotReplaceTheInspectedInstance() throws Exception {
+        String source = """
+                package org.springframework.beans.factory.config;
+                interface BeanPostProcessor { Object postProcessAfterInitialization(Object bean, String name); }
+                class Hook implements BeanPostProcessor {
+                    Object other;
+                    public Object postProcessAfterInitialization(Object bean, String name) {
+                        return %s;
+                    }
+                }
+                """;
+        verify(source.formatted("bean"));
+        String changed = failure(source.formatted("bean instanceof io.github.gmcnicol.kernel.application.Kernel ? other : bean"));
+        assertTrue(changed.contains("SK006:") && changed.contains("Hook.postProcessAfterInitialization"), changed);
+    }
+
+    @Test void anInactiveOrShadowedSlotAndAnInjectedReplacementAreNotProof() throws Exception {
+        actionIndex();
+        String wiring = TYPES + """
+                class Wiring {
+                    @Bean(name="registration"%s) TypedEventProjector<State,Booked> projector() {
+                        return Actions.BOOK.bindProjector(Booked.TYPE, transition -> {});
+                    }
+                    %s
+                }
+                """;
+        verify(wiring.formatted("", "@Bean String presentation() { return \"label\"; }"));
+        for (var change : List.of(wiring.formatted(", autowireCandidate=false", ""),
+                wiring.formatted("", "@Bean(name=\"registration\") Object different() { return null; }"),
+                wiring.formatted("", "@Bean AuthorisedReads alternative(AuthorisedReads supplied) { return supplied; }"))) {
+            String message = failure(change);
+            assertTrue(message.contains("SK006:") && message.contains("Wiring."), message);
+        }
+    }
+
+    @Test void replacedHandlerCannotDelegateToAnUnknownImplementationOrDiscardTheRealResult() throws Exception {
+        actionIndex();
+        index.setProperty("slot.0", "HANDLER|demo.Actions.book");
+        String feature = TYPES + """
+                interface Replacement { java.util.List<TypedStateTransition<State,Booked>> run(); }
+                class Wiring {
+                    @Bean TypedIntentHandler<State,Object,Booked> handler(Replacement replacement) {
+                        return Actions.BOOK.bindHandler((intent, value, state) -> {
+                            var good = java.util.List.of(event(state));
+                            return %s;
+                        });
+                    }
+                    private TypedStateTransition<State,Booked> event(State state) {
+                        return new TypedStateTransition<>(new Booked(), state);
+                    }
+                }
+                """;
+        verify(feature.formatted("good"));
+        String hidden = failure(feature.formatted("state.open() ? good : replacement.run()"));
+        assertTrue(hidden.contains("SK006:") && hidden.contains("Replacement.run"), hidden);
+        assertTrue(failure(feature.formatted("java.util.List.of()")).contains("SK004:"));
+    }
+
+    @Test void managedMutationsFollowTheReceiverAcrossHelpersAndOptionalCallbacks() throws Exception {
+        String feature = """
+                package jakarta.persistence;
+                interface EntityManager { <T> T find(Class<T> type, Object key); }
+                class Row {
+                    String value;
+                    transient String formatted;
+                    void rename(String label) { value = label; }
+                }
+                class Task implements Runnable {
+                    EntityManager manager;
+                    Row current;
+                    public void run() {
+                        Row row = load();
+                        current = row;
+                        current.formatted = current.value;
+                        var copy = new Row();
+                        change(copy, row.value);
+                        %s
+                    }
+                    private Row load() { return manager.find(Row.class, 1); }
+                    private void change(Row item, String text) { item.rename(text); }
+                }
+                """;
+        verify(feature.formatted(""));
+        for (var mutation : List.of("row.value = \"new\";", "change(row, \"new\");", "current.rename(\"new\");",
+                "java.util.Optional.ofNullable(row).ifPresent(it -> it.rename(\"new\"));")) {
+            String message = failure(feature.formatted(mutation));
+            assertTrue(message.contains("SK002:") && message.contains("Task.run") && message.contains("Row.value"), message);
+        }
+    }
+
+    @Test void repositoryManagedResultsAndInheritedProceduresAreNotReadOnlyByName() throws Exception {
+        String source = """
+                package org.springframework.data.repository;
+                @java.lang.annotation.Retention(java.lang.annotation.RetentionPolicy.RUNTIME) @interface Procedure {}
+                interface CrudRepository {
+                    java.util.Optional<Row> findById(long id);
+                    java.util.List<Row> findAll();
+                    @Procedure int getTotal();
+                }
+                interface Rows extends CrudRepository {}
+                class Row { int number; java.util.List<String> labels; }
+                class Service { void act(Rows rows) { %s } }
+                """;
+        verify(source.formatted("int count = rows.findById(1).orElseThrow().number; rows.findAll().clear();"));
+        assertTrue(failure(source.formatted("rows.findAll().getFirst().labels.clear();")).contains("SK002:"));
+        assertTrue(failure(source.formatted("rows.findById(1).ifPresent(row -> row.number++);")).contains("SK002:"));
+        String procedure = failure(source.formatted("rows.getTotal();"));
+        assertTrue(procedure.contains("SK006:") && procedure.contains("Rows.getTotal"), procedure);
+    }
+
+    @Test void unknownFunctionsAndCallableStatementsCannotHideBehindSelect() throws Exception {
+        String sql = MAPPED + """
+                class Task {
+                    void run(Connection connection) throws Exception {
+                        var statement = connection.prepareStatement("select %s from samples");
+                        statement.executeQuery();
+                        %s
+                    }
+                }
+                """;
+        verify(sql.formatted("count(*)", ""));
+        String insert = failure(sql.formatted("count(*)",
+                "connection.prepareStatement(\"insert into samples (id) values (gen_random_uuid())\").executeUpdate();"));
+        assertTrue(insert.contains("SK002:") && insert.contains("writes samples") && !insert.contains("SK006:"), insert);
+        String routine = failure(sql.formatted("private_routine('payload')", ""));
+        assertTrue(routine.contains("SK006:") && !routine.contains("payload"), routine);
+        String call = failure(sql.formatted("count(*)", "connection.prepareCall(\"{call perform_work()}\").executeQuery();"));
+        assertTrue(call.contains("SK006:") && call.contains("prepareCall"), call);
+    }
+
+    @Test void springFluentJdbcUsesTheSqlOperandNotTheLastParameter() throws Exception {
+        String source = """
+                package org.springframework.jdbc.core.simple;
+                interface JdbcClient {
+                    StatementSpec sql(String sql);
+                    interface StatementSpec {
+                        StatementSpec param(String name, Object value);
+                        void update();
+                        Object query();
+                    }
+                }
+                class Task { void run(JdbcClient db) { db.sql("%s").param("key", 42).%s(); } }
+                """;
+        verify(source.formatted("select id from t where id=:key", "query"));
+        String extra = failure(source.formatted("delete from rows where id=:key", "update"));
+        assertTrue(extra.contains("SK002:") && extra.contains("writes rows"), extra);
+    }
+
+    @Test void aFieldOrMutableContainerIsNotItselfAnOutputButCannotLaunderAResponse() throws Exception {
+        String view = MAPPED + """
+                class View {
+                    static class Box { Object value; }
+                    final java.util.List<Object> rows = new java.util.ArrayList<>();
+                    String label = "ready";
+                    private void fill(java.util.List<Object> list, Statement st) throws Exception {
+                        var box = new Box();
+                        box.value = st.executeQuery("select private_value from t").getString(1);
+                        list.add(box);
+                    }
+                    @GetMapping Object render(Statement st) throws Exception {
+                        fill(rows, st);
+                        %s
+                    }
+                    private Object read() { return ((Box) rows.getFirst()).value; }
+                }
+                """;
+        verify(view.formatted("return label;"));
+        String response = failure(view.formatted("return read();"));
+        assertTrue(response.contains("SK003: View.fill") && response.contains("View.render return"), response);
+        assertFalse(response.contains("private_value"), response);
+        String send = failure(view.formatted("System.out.println(read()); return \"fixed\";"));
+        assertTrue(send.contains("PrintStream.println") && !send.contains("View.render return"), send);
+    }
+
+    @Test void sourceRowsMayGoToTheSuppliedConsumerButNotASideChannel() throws Exception {
+        var source = MAPPED + """
+                class Rows implements ReadSource<String> {
+                    java.util.function.Consumer<ReadCandidate<String>> other;
+                    public String revision(Connection connection) { return "revision"; }
+                    public void select(Connection connection, java.util.function.Consumer<ReadCandidate<String>> sink) throws Exception {
+                        var rows = connection.createStatement().executeQuery("select value from rows");
+                        while (rows.next()) {
+                            ReadCandidate<String> row = new ReadCandidate<>("tenant", null, null, rows.getString(1));
+                            sink.accept(row);
+                            %s
+                        }
+                    }
+                }
+                """;
+        verify(source.formatted(""));
+        String side = failure(source.formatted("other.accept(row);"));
+        assertTrue(side.contains("SK003:") && side.contains("Consumer.accept"), side);
+    }
+
+    @Test void formattedAuthorisedDataMayReturnButNotEscapeViaBufferOrASecondFormatterInput() throws Exception {
+        String report = MAPPED + """
+                class View {
+                    private String print(AuthorisedRecord<String> record) { return record.toString(); }
+                    @GetMapping Object view(AuthorisedReads reads, ReadRequest<String> request, ReadSource<String> source,
+                            AuthorisedDisclosures service, AuthorisedDisclosures.Prepared<String> prepared,
+                            AuthorisedDisclosures.Sink sink) throws Exception {
+                        java.io.OutputStream bytes = new java.io.ByteArrayOutputStream();
+                        bytes.write(reads.many(request, source).toString().getBytes());
+                        service.send(prepared, request, "purpose", source, (views, output) -> {
+                            output.write(views.size());
+                            output.write(print(views.getFirst()).getBytes());
+                            %s
+                        }, sink);
+                        return bytes.toString();
+                    }
+                }
+                """;
+        verify(report.formatted(""));
+        var parallel = failure(report.formatted("System.out.println(views.size());"));
+        assertTrue(parallel.contains("SK003:") && parallel.contains("PrintStream.println"), parallel);
+        var mixed = failure(report.formatted("output.write(bytes.toString().getBytes());"));
+        assertTrue(mixed.contains("SK003:") && mixed.contains("OutputStream.write"), mixed);
     }
 
     private static final String TYPES = """

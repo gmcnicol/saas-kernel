@@ -12,10 +12,11 @@ Taxi is the source of semantic meaning. Human-authored Taxi owns semantic names,
 
 Taxi compiler 1.70.0 compiles authored and imported sources. Generation consumes only validated `TaxiDocument`; it does not parse Taxi independently or use raw parser trees. Compiler errors and generator subset failures retain Taxi source, line, and column. Linter findings remain warnings.
 
-Release contains exactly two same-version artefacts:
+The original release contained two same-version artefacts. [ADR 0006](0006-test-only-acceptance-library.md) adds only a test-scoped library from 0.4.0:
 
 - Java 25 `saas-kernel` runtime
 - Java 21 build-only `saas-kernel-taxi-generator` Maven plugin
+- Java 25 test-only `saas-kernel-acceptance-contract` (0.4.0 onwards)
 
 Plugin pins Taxi compiler 1.70.0 and Kotlin 2.2.21. Runtime packages one standard Taxi schema, versioned with Kernel, defining `@Subject`, `@Contract`, `@ProjectedState`, `@Fact`, `@Event`, `@ActionService`, and `@Published`. Applications import these annotations. Plugin and runtime versions must match.
 

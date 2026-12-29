@@ -21,6 +21,18 @@ import org.junit.jupiter.api.io.TempDir;
 class ConformanceTests {
     @TempDir Path work;
 
+    @Test void aSecondOrdinaryBuildClearsTheOldVerdictWithoutRequiringBindings() throws Exception {
+        var project = new MavenProject();
+        project.getBuild().setDirectory(work.toString());
+        Path result = Files.createDirectories(work.resolve("kernel-conformance")).resolve("result.properties");
+        Files.writeString(result, "status=pass");
+        ConformanceMojo.prepare(project, false);
+        assertTrue(Files.notExists(result));
+        Files.writeString(result, "status=pass");
+        assertThrows(IllegalArgumentException.class, () -> ConformanceMojo.prepare(project, true));
+        assertTrue(Files.notExists(result));
+    }
+
     @Test void optingInRequiresTheVerifyBinding() {
         var project = new MavenProject();
         var plugin = new Plugin();

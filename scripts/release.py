@@ -21,7 +21,11 @@ from io import BytesIO
 
 ROOT = Path(__file__).resolve().parents[1]
 GROUP = "io.github.gmcnicol"
-ARTIFACTS = {"saas-kernel": "kernel", "saas-kernel-taxi-generator": "taxi-generator"}
+RUNTIME = "saas-kernel"
+GENERATOR = "saas-kernel-taxi-generator"
+CONTRACT = "saas-kernel-acceptance-contract"
+LEGACY_ARTIFACTS = {RUNTIME: "kernel", GENERATOR: "taxi-generator"}
+ARTIFACTS = {**LEGACY_ARTIFACTS, CONTRACT: "acceptance-contract"}
 SUFFIXES = (".jar", "-sources.jar", "-javadoc.jar", ".pom")
 CEDAR_BASE = "09e21d967f1da2cf2abbe1e0b0b2067b41867735"
 TOOLCHAIN = "rust@sha256:3914072ca0c3b8aad871db9169a651ccfce30cf58303e5d6f2db16d1d8a7e58f"
@@ -93,6 +97,11 @@ def semver(version):
     return int(major), int(minor), int(patch), prerelease
 
 
+def artifacts(version):
+    # Select the format from the trusted reactor, never from the downloaded receipt.
+    return ARTIFACTS if semver(version)[:3] >= (0, 4, 0) else LEGACY_ARTIFACTS
+
+
 def completed_release_version(record):
     require(isinstance(record, dict) and record.get("draft") is False and record.get("prerelease") is False,
             "Expected a published stable release")
@@ -119,7 +128,7 @@ def reactor_version(root):
             child = Path(os.path.abspath(path.parent / (module.text or "") / "pom.xml"))
             pending.append(child)
     own_ids = {field(node, "artifactId") for node in projects}
-    for artifact, module in ARTIFACTS.items():
+    for artifact, module in artifacts(version).items():
         require(root / module / "pom.xml" in seen, "Release artifact missing from reactor")
         node = pom(read_file(root / module / "pom.xml", MAX_METADATA))
         require(field(node, "artifactId") == artifact
@@ -187,7 +196,7 @@ def checkout(root):
 
 def filenames(version):
     return {artifact + "-" + version + suffix: artifact
-            for artifact in ARTIFACTS for suffix in SUFFIXES}
+            for artifact in artifacts(version) for suffix in SUFFIXES}
 
 
 def flat_pom(data, artifact, version):
@@ -195,6 +204,64 @@ def flat_pom(data, artifact, version):
     require(node.find("m:parent", NS) is None, "Consumer POM must have no parent")
     require((field(node, "groupId"), field(node, "artifactId"), field(node, "version"))
             == (GROUP, artifact, version), "Consumer POM coordinates mismatch")
+    if CONTRACT not in artifacts(version):
+        return
+    expected_packaging = "maven-plugin" if artifact == GENERATOR else "jar"
+    require((field(node, "packaging") or "jar") == expected_packaging, "Wrong consumer packaging")
+    direct = set(node.findall("m:dependencies/m:dependency", NS))
+    dependencies = set()
+    for dependency in node.findall(".//m:dependency", NS):
+        group, name, declared = (field(dependency, key) for key in ("groupId", "artifactId", "version"))
+        require(group and name and declared and "${" not in group + name + declared,
+                "Unresolved consumer dependency")
+        if group == GROUP:
+            require(artifact != RUNTIME and name == RUNTIME and declared == version,
+                    "Unexpected or mismatched Kernel dependency")
+        if artifact != CONTRACT:
+            require(name != CONTRACT and group != "junit" and not group.startswith(("org.junit", "org.assertj")),
+                    "Test library in production or plugin POM")
+        if (dependency in direct and field(dependency, "scope") in {"", "compile"}
+                and field(dependency, "optional") != "true" and not field(dependency, "classifier")
+                and field(dependency, "type") in {"", "jar"}):
+            dependencies.add((group, name))
+    if artifact == CONTRACT:
+        require({(GROUP, RUNTIME), ("org.junit.jupiter", "junit-jupiter-api"),
+                 ("org.junit.platform", "junit-platform-launcher"), ("org.assertj", "assertj-core")} <= dependencies,
+                "Missing acceptance contract dependencies")
+
+
+def check_jar(data, artifact, version):
+    with zipfile.ZipFile(BytesIO(data)) as jar:
+        names = jar.namelist()
+        require(len(names) == len(set(names)), "Duplicate JAR entries")
+
+        def metadata(name):
+            require(name in names and jar.getinfo(name).file_size <= MAX_METADATA, "Missing or oversized JAR metadata")
+            return jar.read(name)
+
+        gav = properties(metadata(f"META-INF/maven/{GROUP}/{artifact}/pom.properties"))
+        require((gav.get("groupId"), gav.get("artifactId"), gav.get("version")) == (GROUP, artifact, version),
+                "JAR coordinates mismatch")
+        classes = [name for name in names if name.endswith(".class")]
+        require(classes, "Empty release JAR")
+        major = 65 if artifact == GENERATOR else 69
+        for name in classes:
+            with jar.open(name) as stream:
+                header = stream.read(8)
+            require(header == b"\xca\xfe\xba\xbe\x00\x00\x00" + bytes([major]),
+                    f"Wrong class file version in {artifact}")
+        if artifact != CONTRACT:
+            require(not any(name.startswith(("io/github/gmcnicol/kernel/contract/", "org/junit/", "junit/", "org/assertj/"))
+                            for name in classes), "Test classes in production or plugin JAR")
+        if artifact == GENERATOR:
+            descriptor = ET.fromstring(metadata("META-INF/maven/plugin.xml"))
+            require(sorted(goal.text or "" for goal in descriptor.findall("mojos/mojo/goal")) == ["conformance", "generate"],
+                    "Expected both Taxi plugin goals")
+        if artifact == CONTRACT:
+            listener = metadata("META-INF/services/org.junit.platform.launcher.TestExecutionListener")
+            require(listener.strip() == b"io.github.gmcnicol.kernel.contract.ContractListener"
+                    and "io/github/gmcnicol/kernel/contract/ContractListener.class" in classes,
+                    "Missing acceptance contract listener")
 
 
 def properties(data):
@@ -203,7 +270,7 @@ def properties(data):
         if not line or line.startswith("#"):
             continue
         key, separator, value = line.partition("=")
-        require(separator and key not in result, "Invalid native build properties")
+        require(separator and key not in result, "Invalid build properties")
         result[key] = value
     return result
 
@@ -240,8 +307,12 @@ def native_provenance(root, runtime):
 
 
 def receipt(root, version, source, payload):
-    for artifact in ARTIFACTS:
-        flat_pom(payload[artifact + "-" + version + ".pom"], artifact, version)
+    coordinates = artifacts(version)
+    for artifact in coordinates:
+        base = f"{artifact}-{version}"
+        flat_pom(payload[base + ".pom"], artifact, version)
+        if CONTRACT in coordinates:
+            check_jar(payload[base + ".jar"], artifact, version)
     return {"schema": 1, "version": version, **source,
             "files": {name: digest(data) for name, data in sorted(payload.items())},
             "native": native_provenance(root, payload["saas-kernel-" + version + ".jar"])}
@@ -254,6 +325,8 @@ def adoption(record):
               "runtime.sha256": hashes["saas-kernel-" + version + ".jar"],
               "generator.sha256": hashes["saas-kernel-taxi-generator-" + version + ".jar"],
               "native.sha256": native["native.sha256"], "cargo.lock.sha256": native["cargo.lock.sha256"]}
+    if CONTRACT in artifacts(version):
+        values["acceptance-contract.sha256"] = hashes[f"{CONTRACT}-{version}.jar"]
     return "".join(f"{key}={value}\n" for key, value in values.items()).encode("ascii")
 
 

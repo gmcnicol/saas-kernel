@@ -91,9 +91,11 @@ jobs:
         if: steps.registry.outputs.state == 'empty'
         env:
           MAVEN_GPG_PASSPHRASE: ${{ secrets.MAVEN_GPG_PASSPHRASE }}
+          ARTIFACTS: ${{ steps.candidate.outputs.artifacts }}
         run: |
           cp -a "$RUNNER_TEMP/kernel-release" "$RUNNER_TEMP/signing-input"
-          for artifact in saas-kernel saas-kernel-taxi-generator; do
+          read -ra artifacts <<< "${ARTIFACTS:?}"
+          for artifact in "${artifacts[@]}"; do
             base="$RUNNER_TEMP/signing-input/$artifact-$VERSION"
             ./mvnw --batch-mode --no-transfer-progress -N -Prelease \
               org.apache.maven.plugins:maven-gpg-plugin:3.2.8:sign-and-deploy-file \

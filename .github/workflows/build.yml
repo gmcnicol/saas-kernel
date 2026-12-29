@@ -62,21 +62,29 @@ jobs:
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
-          test -f "kernel/target/saas-kernel-$VERSION.jar"
-          test -f "kernel/target/saas-kernel-$VERSION-sources.jar"
-          test -f "kernel/target/saas-kernel-$VERSION-javadoc.jar"
-          test -f "kernel/target/saas-kernel-$VERSION.jar.sha256"
-          test -f kernel/.flattened-pom.xml
-          test -f "taxi-generator/target/saas-kernel-taxi-generator-$VERSION.jar"
-          test -f "taxi-generator/target/saas-kernel-taxi-generator-$VERSION-sources.jar"
-          test -f "taxi-generator/target/saas-kernel-taxi-generator-$VERSION-javadoc.jar"
-          test -f "taxi-generator/target/saas-kernel-taxi-generator-$VERSION.jar.sha256"
+          for module in kernel taxi-generator acceptance-contract; do
+            artifact=saas-kernel
+            if [[ $module != kernel ]]; then artifact+="-$module"; fi
+            test -f "$module/.flattened-pom.xml"
+            if grep -q '<parent>' "$module/.flattened-pom.xml"; then exit 1; fi
+            for suffix in .jar -sources.jar -javadoc.jar; do
+              file="$module/target/$artifact-$VERSION$suffix"
+              test -f "$file"
+              test -f "$file.sha256"
+              expected=$(<"$file.sha256")
+              test "$expected" = "$(sha256sum "$file" | cut -d' ' -f1)"
+            done
+          done
           javap -verbose -classpath "taxi-generator/target/saas-kernel-taxi-generator-$VERSION.jar" io.github.gmcnicol.taxi.GenerateMojo | grep -q 'major version: 65'
-          ! grep -q '<parent>' kernel/.flattened-pom.xml
-          ! grep -q '<parent>' taxi-generator/.flattened-pom.xml
+          javap -verbose -classpath "acceptance-contract/target/saas-kernel-acceptance-contract-$VERSION.jar" io.github.gmcnicol.kernel.contract.ContractListener | grep -q 'major version: 69'
           grep -q '<url>https://github.com/gmcnicol/saas-kernel</url>' kernel/.flattened-pom.xml
-          jar tf "applications/keep-in-touch-crm/target/keep-in-touch-crm-$VERSION.jar" | grep -q '^BOOT-INF/'
-          jar tf "applications/ledgerling/target/ledgerling-$VERSION.jar" | grep -q '^BOOT-INF/'
+          for app in keep-in-touch-crm ledgerling; do
+            jar tf "applications/$app/target/$app-$VERSION.jar" > "$RUNNER_TEMP/$app.entries"
+            grep -q '^BOOT-INF/' "$RUNNER_TEMP/$app.entries"
+            if grep -Ei '^BOOT-INF/lib/.*(saas-kernel-acceptance-contract|saas-kernel-taxi-generator|junit|assertj).*\.jar$' "$RUNNER_TEMP/$app.entries"; then
+              echo "Test or build dependency in packaged $app"; exit 1
+            fi
+          done
           test -z "$(find . -name Dockerfile -print -quit)"
       - name: Check binary compatibility against the last completed release
         if: steps.version.outputs.release == 'true'

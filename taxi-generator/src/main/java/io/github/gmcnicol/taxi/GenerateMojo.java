@@ -47,7 +47,7 @@ public final class GenerateMojo extends AbstractMojo {
     public void execute() throws MojoExecutionException {
         try {
             boolean conformance = ConformanceMojo.enabled(session);
-            if (conformance) ConformanceMojo.prepare(project);
+            ConformanceMojo.prepare(project, conformance);
             var runtime = project.getDependencies().stream()
                     .filter(dependency -> dependency.getGroupId().equals("io.github.gmcnicol"))
                     .filter(dependency -> dependency.getArtifactId().equals("saas-kernel"))

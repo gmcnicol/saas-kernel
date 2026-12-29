@@ -17,6 +17,8 @@ final class ApplicationChecks {
     private static final String DATA = APP + "ApplicationWorkflowData";
     private static final String PAYLOAD = APP + "TypedCandidatePayload";
     private static final String OFFER = APP + "TypedActionOffer";
+    private static final Set<String> BOUNDARIES = Set.of(APP + "Kernel", APP + "AuthorisedReads", APP + "AuthorisedDisclosures");
+    private static final String FACTORY_BEAN = SPRING + "beans/factory/FactoryBean";
     private static final Map<String, String> FACTORIES = Map.of(
             "bindProjector", PACK + "TypedEventProjector", "bindHandler", PACK + "TypedIntentHandler",
             "bindApplicability", PACK + "TypedApplicabilityPolicy", "bind", PACK + "TypedFactDerivation");
@@ -65,6 +67,10 @@ final class ApplicationChecks {
 
     Set<String> requiredContracts() { return Set.copyOf(contracts); }
 
+    Map<String, String> httpRegistrations() throws MojoFailureException {
+        return RouteChecks.registrations(inventory);
+    }
+
     Set<String> protectedRoutes() throws MojoFailureException {
         return RouteChecks.required(inventory);
     }
@@ -91,8 +97,8 @@ final class ApplicationChecks {
                 inventory.violations.add("SK004: " + type.name.replace('/', '.')
                         + " implements a slot directly; register the generated descriptor binding");
             }
-            if (Set.of(APP + "Kernel", APP + "AuthorisedReads", APP + "AuthorisedDisclosures").stream()
-                    .anyMatch(api -> inventory.is(type.name, api))) {
+            if (BOUNDARIES.stream().anyMatch(api -> inventory.is(type.name, api))
+                    || inventory.is(type.name, FACTORY_BEAN) && protectedProduct(type.signature)) {
                 inventory.violations.add("SK006: " + type.name.replace('/', '.')
                         + " replaces a protected boundary; inject the Kernel implementation");
             }
@@ -101,14 +107,11 @@ final class ApplicationChecks {
         for (String slot : slots) {
             if (!registered.contains(slot)) inventory.violations.add("SK004: missing generated binding for " + slot);
         }
-        for (Method bean : inventory.beans) {
-            if (FACTORIES.containsValue(bean.result()) && inventory.calls(bean).stream().noneMatch(this::factory)) {
-                inventory.violations.add("SK004: " + bean.display() + " unverified replacement; return a generated slot binding");
-            }
-        }
+        checkRegistrations();
         identifyExclusiveRoles();
         checkTransitions();
         var persistence = new Persistence(inventory);
+        checkDispatch(persistence);
         if (!persistence.technicalShapes.isEmpty()) contracts.add("StorageLifecycleContract");
         new WriteChecks(inventory, persistence, exclusive).verify(classes, review);
         new ReleaseChecks(inventory, persistence, roles, exclusive).verify();
@@ -130,6 +133,91 @@ final class ApplicationChecks {
         if (!inventory.violations.isEmpty()) throw new MojoFailureException(String.join("\n", inventory.violations));
     }
 
+    private boolean protectedProduct(String signature) {
+        if (signature == null) return false;
+        return BOUNDARIES.stream().anyMatch(api -> signature.contains("L" + api + ";"))
+                || FACTORIES.values().stream().anyMatch(slot -> signature.contains("L" + slot + "<") || signature.contains("L" + slot + ";"));
+    }
+
+    private void checkRegistrations() {
+        var names = new HashMap<String, Set<Method>>();
+        for (var method : inventory.methods.keySet()) {
+            if (!inventory.is(method.owner(), SPRING + "beans/factory/config/BeanPostProcessor")
+                    || !Set.of("postProcessBeforeInitialization", "postProcessAfterInitialization").contains(method.name())) continue;
+            var flow = inventory.flows.get(method);
+            if (flow == null || flow.returns.stream().anyMatch(r -> flow.operands.get(r).getFirst().stream()
+                    .anyMatch(n -> !Objects.equals(flow.parameters.get(n), 1)))) {
+                inventory.violations.add("SK006: " + method.display() + " can replace registered beans; return the original instance");
+            }
+        }
+        for (Method bean : inventory.beans) {
+            var declaration = inventory.methods.get(bean);
+            String product = bean.result();
+            boolean slot = FACTORIES.values().stream().anyMatch(api -> inventory.is(product, api));
+            if (slot && inventory.calls(bean).stream().noneMatch(this::factory)) {
+                inventory.violations.add("SK004: " + bean.display() + " unverified replacement; return a generated slot binding");
+            }
+            if (BOUNDARIES.stream().anyMatch(api -> inventory.is(product, api)) || inventory.is(product, FACTORY_BEAN)
+                    && declaration.signature != null && protectedProduct(declaration.signature.substring(declaration.signature.indexOf(')') + 1))) {
+                inventory.violations.add("SK006: " + bean.display() + " supplies a replacement protected bean; inject the Kernel implementation");
+            }
+            if (indexed && Set.of(APP + "SemanticRegistry", PACK + "SemanticBindings").contains(product)) {
+                var flow = inventory.flows.get(bean);
+                if (flow == null || flow.returns.isEmpty() || flow.returns.stream().anyMatch(r ->
+                        flow.operands.get(r).getFirst().stream().anyMatch(value -> !(value instanceof FieldInsnNode field)
+                                || field.getOpcode() != GETSTATIC || !generated.contains(field.owner + ".class")
+                                || !field.desc.equals("L" + product + ";")))) {
+                    inventory.violations.add("SK006: " + bean.display() + " must return the generated semantic registration");
+                }
+            }
+            Set<String> aliases = new TreeSet<>();
+            if (declaration.visibleAnnotations != null) for (var annotation : declaration.visibleAnnotations) {
+                if (!annotation.desc.equals(BEAN) || annotation.values == null) continue;
+                for (int i = 0; i < annotation.values.size(); i += 2) {
+                    var key = annotation.values.get(i);
+                    var value = annotation.values.get(i + 1);
+                    if (Set.of("name", "value").contains(key) && value instanceof List<?> list) list.forEach(a -> aliases.add(a.toString()));
+                    if (slot && Set.of("autowireCandidate", "defaultCandidate").contains(key) && Boolean.FALSE.equals(value)) {
+                        inventory.violations.add("SK006: " + bean.display() + " excludes its slot from injection; register an active binding");
+                    }
+                }
+            }
+            if (aliases.isEmpty()) aliases.add(bean.name());
+            for (String alias : aliases) names.computeIfAbsent(alias, ignored -> new LinkedHashSet<>()).add(bean);
+        }
+        for (var group : names.values()) {
+            if (group.size() > 1 && group.stream().anyMatch(bean -> FACTORIES.containsValue(bean.result()))) {
+                inventory.violations.add("SK006: " + group.stream().map(Method::display).sorted().toList()
+                        + " share a slot registration; use distinct unconditional bean identities");
+            }
+        }
+    }
+
+    private void checkDispatch(Persistence persistence) {
+        var pending = new ArrayDeque<>(exclusive.keySet());
+        pending.addAll(inventory.jobs);
+        pending.addAll(inventory.routes);
+        var seen = new HashSet<Method>();
+        while (!pending.isEmpty()) {
+            Method method = pending.remove();
+            if (!seen.add(method)) continue;
+            for (var call : inventory.calls(method)) {
+                pending.addAll(call.implementations());
+                if (persistence.effects.containsKey(call.instruction())) continue;
+                String owner = call.target().owner();
+                boolean indirect = inventory.is(owner, SPRING + "beans/factory/ObjectProvider")
+                        || owner.equals("java/lang/Runnable") && call.target().name().equals("run")
+                        || owner.equals("java/util/concurrent/Callable") && call.target().name().equals("call")
+                        || exclusive.containsKey(method) && owner.startsWith("java/util/function/");
+                if (inventory.unresolved(call) || indirect && call.instance() && call.implementations().isEmpty() && call.inputs().getFirst().stream()
+                        .anyMatch(n -> !(n instanceof InvokeDynamicInsnNode))) {
+                    inventory.violations.add("SK006: " + call.site() + inventory.path(method)
+                            + " unresolved protected dispatch; bind an inspected implementation");
+                }
+            }
+        }
+    }
+
     private boolean factory(Call call) {
         var target = call.target();
         return target.owner().equals(ACTION) && target.name().startsWith("bind")
@@ -143,7 +231,7 @@ final class ApplicationChecks {
             bind(call);
             return;
         }
-        if (owner.equals(APP + "Kernel")) {
+        if (inventory.is(owner, APP + "Kernel")) {
             if (name.equals("execute")) contracts.add("ExactIntentExecutionContract");
             if (name.equals("accept") || name.equals("execute")) {
                 contracts.add("TypedKernelBehaviourContract");
@@ -154,8 +242,8 @@ final class ApplicationChecks {
                 }
             }
         }
-        if (owner.equals(APP + "AuthorisedReads")) contracts.add("AuthorisationContract");
-        if (owner.equals(APP + "AuthorisedDisclosures")) contracts.add("AuthorisedDisclosureContract");
+        if (inventory.is(owner, APP + "AuthorisedReads")) contracts.add("AuthorisationContract");
+        if (inventory.is(owner, APP + "AuthorisedDisclosures")) contracts.add("AuthorisedDisclosureContract");
         if (IMPLEMENTATIONS.containsKey(name) && inventory.is(owner, IMPLEMENTATIONS.get(name))
                 || inventory.is(owner, DATA) && workflowWrite(call.target())) {
             String rule = name.equals("isApplicable") || name.equals("derive") ? "SK004" : "SK001";
@@ -290,6 +378,12 @@ final class ApplicationChecks {
     }
 
     private void checkTransitions() {
+        for (Role role : bindings.values()) {
+            if (role.kind().equals("HANDLER") && !emits(role.implementation(), role, new HashSet<>())) {
+                inventory.violations.add("SK004: " + role.implementation().display() + " has an unverified result for "
+                        + role.identity() + "; return a non-empty list of the bound transitions on every successful path");
+            }
+        }
         for (var call : inventory.calls.values()) {
             if (!call.target().owner().equals(APP + "TypedStateTransition") || !call.target().name().equals("<init>")) continue;
             var owners = exclusive.getOrDefault(call.caller(), Set.of());
@@ -306,6 +400,31 @@ final class ApplicationChecks {
                 }
             }
         }
+    }
+
+    // A constructor elsewhere in the handler is not proof of the value actually returned.
+    private boolean emits(Method method, Role role, Set<AbstractInsnNode> visiting) {
+        var flow = inventory.flows.get(method);
+        return flow != null && !flow.returns.isEmpty() && exclusive.getOrDefault(method, Set.of()).contains(role)
+                && flow.returns.stream().allMatch(result -> flow.operands.get(result).getFirst().stream()
+                        .allMatch(value -> transitionValue(value, role, visiting)));
+    }
+
+    private boolean transitionValue(AbstractInsnNode value, Role role, Set<AbstractInsnNode> visiting) {
+        if (value instanceof TypeInsnNode type) return type.getOpcode() == NEW && type.desc.equals(APP + "TypedStateTransition");
+        var producer = inventory.calls.get(value);
+        if (producer == null || producer.reference() || !visiting.add(value)) return false;
+        var target = producer.target();
+        boolean valid;
+        if (target.owner().equals("java/util/List") && Set.of("of", "copyOf").contains(target.name())
+                || target.owner().equals("java/util/Collections") && target.name().equals("singletonList")) {
+            valid = !producer.inputs().isEmpty() && producer.inputs().stream().flatMap(Set::stream)
+                    .allMatch(item -> transitionValue(item, role, visiting));
+        } else {
+            valid = !producer.implementations().isEmpty() && producer.implementations().stream().allMatch(m -> emits(m, role, visiting));
+        }
+        visiting.remove(value);
+        return valid;
     }
 
     private static boolean workflowWrite(Method method) {
@@ -326,6 +445,10 @@ final class ApplicationChecks {
         for (Method method : inventory.methods.keySet()) {
             if (!inventory.is(method.owner(), DATA) || inventory.entry(method)
                     || !workflowWrite(method) && !workflowRead(method)) continue;
+            if (inventory.conditional(method)) {
+                inventory.violations.add("SK006: " + method.display() + " conditional workflow registration; use one unconditional adapter");
+                continue;
+            }
             if (indexed && inventory.annotations(inventory.classes.get(method.owner()).visibleAnnotations).stream()
                     .noneMatch(a -> a.endsWith("/Component;") || a.endsWith("/Repository;") || a.endsWith("/Service;"))
                     && inventory.beans.stream().flatMap(bean -> inventory.calls(bean).stream()).noneMatch(c ->

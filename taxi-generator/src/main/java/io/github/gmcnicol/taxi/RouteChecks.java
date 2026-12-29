@@ -21,7 +21,7 @@ final class RouteChecks {
     static Set<String> required(OperationInventory inventory) throws MojoFailureException {
         var pending = new ArrayDeque<Method>();
         for (var call : inventory.calls.values()) {
-            if (BOUNDARIES.contains(call.target().owner())) pending.add(call.caller());
+            if (BOUNDARIES.stream().anyMatch(api -> inventory.is(call.target().owner(), api))) pending.add(call.caller());
         }
         var seen = new HashSet<Method>();
         var routes = new TreeSet<String>();
@@ -31,28 +31,47 @@ final class RouteChecks {
             for (var caller : inventory.callers(method)) pending.add(caller.caller());
             if (inventory.jobs.contains(method)) throw unsupported(method);
             if (!inventory.routes.contains(method)) continue;
-            String prefix = "";
-            var annotations = inventory.classes.get(method.owner()).visibleAnnotations;
-            if (annotations != null) {
-                for (var annotation : annotations) {
-                    if (annotation.desc.equals(MAPPING + "RequestMapping;")) prefix = path(annotation, method);
-                }
-            }
-            var mappings = inventory.methods.get(method).visibleAnnotations;
-            if (mappings == null) throw unsupported(method);
-            int count = 0;
-            for (var annotation : mappings) {
-                if (!annotation.desc.startsWith(MAPPING) || !annotation.desc.endsWith("Mapping;")) continue;
-                String verb = annotation.desc.substring(MAPPING.length(), annotation.desc.length() - "Mapping;".length());
-                String path = prefix + path(annotation, method);
-                if (!Set.of("Get", "Post", "Put", "Patch", "Delete").contains(verb)
-                        || !path.matches("/(?:[a-zA-Z0-9_./-]|\\{\\w+})*")
-                        || !routes.add("HTTP:" + verb.toUpperCase(Locale.ROOT) + " " + path)) throw unsupported(method);
-                count++;
-            }
-            if (count != 1) throw unsupported(method);
+            if (!routes.add("HTTP:" + route(inventory, method))) throw unsupported(method);
         }
         return routes;
+    }
+
+    /** Compare the live Spring MVC registry, including aliases, with the compiled handler identities. */
+    static java.util.Map<String, String> registrations(OperationInventory inventory) throws MojoFailureException {
+        var handlers = new java.util.TreeMap<String, String>();
+        for (var method : inventory.routes) {
+            var annotations = inventory.methods.get(method).visibleAnnotations;
+            if (annotations == null || annotations.stream().noneMatch(a ->
+                    a.desc.startsWith(MAPPING) && a.desc.endsWith("Mapping;"))) continue;
+            if (handlers.put(route(inventory, method), method.display() + method.desc()) != null) {
+                throw unsupported(method);
+            }
+        }
+        return handlers;
+    }
+
+    private static String route(OperationInventory inventory, Method method) throws MojoFailureException {
+        String prefix = "";
+        var annotations = inventory.classes.get(method.owner()).visibleAnnotations;
+        if (annotations != null) {
+            for (var annotation : annotations) {
+                if (annotation.desc.equals(MAPPING + "RequestMapping;")) prefix = path(annotation, method);
+            }
+        }
+        var mappings = inventory.methods.get(method).visibleAnnotations;
+        if (mappings == null) throw unsupported(method);
+        String route = null;
+        for (var annotation : mappings) {
+            if (!annotation.desc.startsWith(MAPPING) || !annotation.desc.endsWith("Mapping;")) continue;
+            String verb = annotation.desc.substring(MAPPING.length(), annotation.desc.length() - "Mapping;".length());
+            String path = prefix + path(annotation, method);
+            if (!Set.of("Get", "Post", "Put", "Patch", "Delete").contains(verb)
+                    || !path.matches("/(?:[a-zA-Z0-9_./-]|\\{\\w+})*")
+                    || route != null) throw unsupported(method);
+            route = verb.toUpperCase(Locale.ROOT) + " " + path;
+        }
+        if (route == null) throw unsupported(method);
+        return route;
     }
 
     private static String path(AnnotationNode annotation, Method method) throws MojoFailureException {

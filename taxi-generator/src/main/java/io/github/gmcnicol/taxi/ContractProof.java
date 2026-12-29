@@ -25,16 +25,21 @@ final class ContractProof {
     /** Report-only compatibility seam for the original fixture. Never used for an enabled build. */
     static void verify(Path library, Path tests, Path build, Instant start, Set<String> required)
             throws IOException, MojoFailureException {
-        reports(ContractCases.expected(library, tests, build, required), build, start, null);
+        reports(ContractCases.expected(library, tests, build, required, ""), build, start, null);
     }
 
     static int verify(Path library, Path tests, Path build, Instant start, Set<String> required, String runId)
             throws IOException, MojoFailureException {
+        return verifiedCases(library, tests, build, start, required, runId, "").size();
+    }
+
+    static java.util.List<String> verifiedCases(Path library, Path tests, Path build, Instant start, Set<String> required, String runId,
+            String mappings) throws IOException, MojoFailureException {
         if (runId == null || !runId.matches("[a-zA-Z0-9_-]+")) {
             throw new MojoFailureException("SK009: generate a fresh conformance run ID before testing");
         }
         try {
-            var expected = ContractCases.expected(library, tests, build, required);
+            var expected = ContractCases.expected(library, tests, build, required, mappings);
             var events = reports(expected, build, start, runId);
             Path directory = build.resolve("kernel-conformance/proof").resolve(runId);
             if (!Files.isDirectory(directory, LinkOption.NOFOLLOW_LINKS)) {
@@ -53,10 +58,11 @@ final class ContractProof {
                 String digest = HexFormat.of().formatHex(sha256().digest((inputs + events.get(test)).getBytes(UTF_8)));
                 if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS) || Files.size(file) != digest.length()
                         || Files.getLastModifiedTime(file).toInstant().isBefore(start) || !digest.equals(Files.readString(file))) {
-                    throw new MojoFailureException("SK009: stale or mismatched JUnit evidence; rerun " + test + " unchanged");
+                    throw new MojoFailureException("SK009: stale or mismatched JUnit evidence; check live registrations and rerun " + test);
                 }
             }
-            return expected.values().stream().mapToInt(Map::size).sum();
+            return expected.entrySet().stream().flatMap(suite -> suite.getValue().keySet().stream()
+                    .map(name -> suite.getKey() + "#" + name)).toList();
         } catch (IOException | RuntimeException e) {
             throw new MojoFailureException("SK009: invalid contract proof; rebuild and run all required suites", e);
         }

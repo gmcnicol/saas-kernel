@@ -25,6 +25,10 @@ public final class ContractListener implements TestExecutionListener {
     @Target(ElementType.METHOD)
     @interface Cases { String[] value(); }
 
+    private static final ThreadLocal<String> MAPPINGS = new ThreadLocal<>();
+
+    static void observedMappings(String mappings) { MAPPINGS.set(mappings); }
+
     private final Map<String, StringBuilder> events = new HashMap<>();
     private Path pending;
     private String inputs;
@@ -71,6 +75,10 @@ public final class ContractListener implements TestExecutionListener {
         }
         var segment = id.getLastSegment();
         String child = segment.getType().equals("dynamic-test") ? segment.getValue() + ":" + test.getDisplayName() : "";
+        if (owner == HttpRouteContract.class) {
+            child = MAPPINGS.get();
+            MAPPINGS.remove();
+        }
         events.computeIfAbsent(source.getClassName(), ignored -> new StringBuilder(inputs))
                 .append(source.getClassName()).append('\t').append(owner.getName()).append('#').append(source.getMethodName())
                 .append('\t').append(segment.getType()).append('\t').append(child).append('\t').append(status).append('\n');

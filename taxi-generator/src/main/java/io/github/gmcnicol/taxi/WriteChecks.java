@@ -17,11 +17,13 @@ final class WriteChecks {
     private final Set<String> projection = new HashSet<>();
     private final Map<String, Set<String>> pending = new HashMap<>();
     private final Map<Role, Set<String>> consumed = new HashMap<>();
+    private final boolean workflowStorage;
 
     WriteChecks(OperationInventory inventory, Persistence persistence, Map<Method, Set<Role>> exclusive) {
         this.inventory = inventory;
         this.persistence = persistence;
         this.exclusive = exclusive;
+        workflowStorage = exclusive.values().stream().flatMap(Set::stream).anyMatch(role -> role.kind().equals("readState"));
     }
 
     /** External review file, never discovered in Application resources. One line per exact reviewed effect:
@@ -61,7 +63,8 @@ final class WriteChecks {
                 }
             }
             if (purpose != null || roles.isEmpty() || !roles.stream().allMatch(role -> matches(effect, role))) {
-                String reason = purpose != null ? "without matching role and independent technical review"
+                String reason = effect.verb().equals("dirty") ? "managed state by dirty checking without a verified storage target"
+                        : purpose != null ? "without matching role and independent technical review"
                         : roles.isEmpty() ? "outside a bound Event projector or workflow callback"
                         : "not a unique scoped effect for " + roles.iterator().next().kind();
                 inventory.violations.add("SK002: " + call.site() + inventory.path(call.caller()) + " writes "
@@ -81,13 +84,15 @@ final class WriteChecks {
         if (effect.table().isEmpty()) return false;
         var used = consumed.computeIfAbsent(role, ignored -> new HashSet<>());
         boolean candidate = effect.scoped() && effect.intent()
-                && pending.getOrDefault(role.identity(), Set.of()).contains(effect.table());
+                && pending.getOrDefault(role.identity(), Set.of()).equals(Set.of(effect.table()));
         return switch (role.kind()) {
-            case "saveCandidate" -> candidate && effect.verb().equals("insert") && used.add(effect.table());
-            case "discardCandidate" -> candidate && effect.verb().equals("delete") && used.add(effect.table());
+            case "saveCandidate" -> candidate && effect.verb().equals("insert") && used.add(effect.table())
+                    && counterpart(role, effect.table(), "discardCandidate", "delete");
+            case "discardCandidate" -> candidate && effect.verb().equals("delete") && used.add(effect.table())
+                    && counterpart(role, effect.table(), "saveCandidate", "insert");
             case "PROJECTOR" -> {
                 // Without workflow storage only one concrete, exclusive projection statement can be inferred.
-                if (projection.isEmpty() && pending.isEmpty()) yield used.add("projection");
+                if (!workflowStorage && pending.isEmpty()) yield used.add("projection");
                 if (!effect.scoped() || !effect.verb().equals("update")) yield false;
                 if (projection.contains(effect.table())) yield used.add("projection");
                 yield effect.intent() && pending.values().stream().anyMatch(t -> t.contains(effect.table()))
@@ -95,5 +100,11 @@ final class WriteChecks {
             }
             default -> false;
         };
+    }
+
+    private boolean counterpart(Role role, String table, String kind, String verb) {
+        return persistence.effects.values().stream().anyMatch(other -> other.write() && other.scoped() && other.intent()
+                && other.table().equals(table) && other.verb().equals(verb)
+                && roles(other).stream().anyMatch(r -> r.kind().equals(kind) && r.identity().equals(role.identity())));
     }
 }

@@ -1,9 +1,6 @@
 # Authorisation acceptance contract (#72)
 
-The existing `acceptance-contract` reactor module is **test-only and not deployed**.
-Applications depend on it with test scope. It is not a third release artefact or a
-runtime JUnit API. The released runtime and Taxi generator remain the only two
-artefacts. No property library, service, native code or new dependency is required.
+From 0.4.0, `io.github.gmcnicol:saas-kernel-acceptance-contract` is a same-version **test-only** release artefact under [ADR 0006](adr/0006-test-only-acceptance-library.md). Applications use Maven test scope. Neither the library nor its JUnit and AssertJ dependencies belong in a production Application. See [conformance](conformance.md) for the optional verification goal.
 
 ## Small fixture surface
 

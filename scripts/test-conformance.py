@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the external Ledgerling regression against already packaged checkout artefacts.
+"""Run Ledgerling and its disposable Project pipeline against packaged checkout artefacts.
 
 Requires the cached Maven wrapper/distribution, JDK 25, Docker and a populated
 third-party Maven cache. No reactor build, install, signing or publication.
@@ -116,11 +116,82 @@ def remove_goal(pom):
     tree.write(pom, encoding='utf-8', xml_declaration=True)
 
 
-# Each added service compiles a single independent mutation. Neither fixture
-# replaces an Action, binding, test or migration, or runs SQL against a product.
+PROJECT_TEST = 'approvesProjectAndStartsDeliveryWithSharedHistory'
+WORKFLOW = GROUP + '.ledgerling.TypedWorkflowTests'
+
+
+def remodel(app):
+    # Adapt the two-step workflow in source, before generation. Keep its real
+    # routes, policy, callbacks, migration chain and inherited contract suites.
+    names = {
+        'ledger_filing_projection': 'project', 'ledger_filing_change': 'shared_history',
+        'Filing': 'Project', 'filing': 'project', 'FILING': 'PROJECT',
+        'LedgerlingActions': 'ProjectActions', 'DocumentRequestId': 'ProposalId',
+        'requestId': 'proposalId', 'request_id': 'proposal_id',
+        'RecordRecordsReceived': 'ApproveProject', 'recordRecordsReceived': 'approveProject',
+        'RECORD_RECORDS_RECEIVED': 'APPROVE_PROJECT', 'Record records received': 'Approve project',
+        'RecordsReceived': 'ProjectApproved', 'recordsReceived': 'projectApproved',
+        'RECORDS_RECEIVED': 'PROJECT_APPROVED',
+        'receivedAt': 'approvedAt', 'received_at': 'approved_at', 'RECEIVED_AT': 'APPROVED_AT',
+        'RecordsOutstanding': 'ApprovalPending', 'recordsOutstanding': 'approvalPending',
+        'records_outstanding': 'approval_pending',
+        'Preparation': 'Delivery', 'preparation': 'delivery', 'PREPARATION': 'DELIVERY',
+    }
+    src = app / 'src'
+    for path in src.rglob('*'):
+        if path.suffix not in {'.java', '.taxi', '.cedar', '.sql'}:
+            continue
+        text = path.read_text()
+        for old, new in names.items():
+            text = text.replace(old, new)
+        path.write_text(text)
+    queries = app / JAVA / 'LedgerlingFilingQueries.java'
+    queries.rename(queries.with_name('LedgerlingProjectQueries.java'))
+
+    def change(path, old, new):
+        text = path.read_text()
+        require(text.count(old) == 1, f'Project fixture no longer matches {path.name}: {old}')
+        path.write_text(text.replace(old, new))
+
+    # The approval Event carries the actual approved time in flight. Only the
+    # Application's pending row, promoted in place by the projector, retains it.
+    resources = src / 'main/resources'
+    change(resources / 'semantic-pack/schema.taxi', 'model ProjectApprovedEventV1 {\n    proposalId: ProposalId',
+           'model ProjectApprovedEventV1 {\n    projectId: ProjectId\n    approvedAt: Instant')
+    change(app / JAVA / 'TypedLedgerlingSemanticConfiguration.java',
+           'new ProjectApprovedEventV1(projection.proposalId())',
+           'new ProjectApprovedEventV1(projection.projectId(), payload.approvedAt())')
+    change(resources / 'db/application/migration/V2__create_filing_projection.sql',
+           'PRIMARY KEY (tenant_id, project_id)',
+           'CHECK (NOT (approval_pending AND delivery_started)),\n    PRIMARY KEY (tenant_id, project_id)')
+
+    tests = src / 'test/java' / GROUP_PATH / 'ledgerling'
+    # Pin the adapted migrations and test-only Cedar bundles, not whatever
+    # happens to be on disk during the run. Maven builds the main bundles.
+    change(tests / 'StorageLifecycleTests.java', '15843507, 373994361, 1011613812, 1887364429',
+           '15843507, 208641639, 357731484, -164722048')
+    for bundle, checksum in {
+        'reads': 'b326adfe37d7cadb43817383cf6cc5af6bc675ada345c66a660b877ddabfccb8',
+        'capabilities': 'b0879585e403cc5b1edcf24f9f5bb6e4560301113f1864da6b2e1ccf42178423',
+    }.items():
+        (src / 'test/resources' / bundle / 'checksum.sha256').write_text(checksum + '\n')
+    workflow = tests / 'TypedWorkflowTests.java'
+    change(workflow, 'import java.time.Instant;',
+           f'import {GROUP}.ledgerling.bindings.{GROUP}.ledgerling.StartDeliveryCandidateV1;\nimport java.time.Instant;')
+    anchor = '    private static void seedProject('
+    test = (ROOT / 'scripts/conformance/project-workflow.java.inc').read_text()
+    change(workflow, anchor, test + '\n' + anchor)
+
+
+# Each extra route inserts directly into the very same migrated relation as
+# the remodelled workflow. No binding, migration or test changes in a pair.
 WRITES = {
-    'project': ('DirectProject', 'create', 'INSERT INTO project (tenant_id, name) VALUES (?, ?)'),
-    'history': ('DirectHistory', 'append', 'INSERT INTO shared_history (tenant_id, payload) VALUES (?, ?::jsonb)'),
+    'project': ('DirectProject', 'create', 'kernel_worker',
+                'INSERT INTO project (tenant_id, project_id, client_reference, proposal_id, project_due_at, '
+                "approval_pending, delivery_started) VALUES (?, ?, ?, gen_random_uuid()::text, now(), true, false)"),
+    'history': ('DirectHistory', 'append', 'kernel_runtime',
+                'INSERT INTO shared_history (tenant_id, project_id, approved_at, intent_id, change_kind, applied) '
+                "VALUES (?, ?, ?, gen_random_uuid(), 'PROJECT_APPROVED', true)"),
 }
 
 
@@ -133,27 +204,29 @@ def mutate(app, name, write):
         require(content.count('Open facts:') == 1, 'Presentation fixture no longer matches')
         view.write_text(content.replace('Open facts:', 'Current facts:'))
     if write:
-        owner, method, sql = WRITES[write]
+        owner, method, role, sql = WRITES[write]
         (app / JAVA / f'{owner}.java').write_text(f'''package io.github.gmcnicol.ledgerling;
 
 import org.springframework.jdbc.core.JdbcTemplate;
 
 @org.springframework.web.bind.annotation.RestController
-final class {owner} {{
+class {owner} {{
     private final JdbcTemplate jdbc;
     {owner}(JdbcTemplate jdbc) {{ this.jdbc = jdbc; }}
 
     @org.springframework.web.bind.annotation.PostMapping("/regression/{write}")
-    void {method}(String tenantId, String value) {{
-        jdbc.update("{sql}", tenantId, value);
+    @org.springframework.transaction.annotation.Transactional
+    public void {method}(String tenantId, String projectId, String value) {{
+        jdbc.execute("SET LOCAL ROLE {role}");
+        jdbc.queryForObject("SELECT set_config('kernel.tenant_id', ?, true)", String.class, tenantId);
+        jdbc.update("{sql}", tenantId, projectId, value);
     }}
 }}
 ''')
 
 
 def check_tests(target, enabled):
-    counts = {}
-    projected = False
+    suites = {}
     for report in (target / 'surefire-reports').glob('TEST-*.xml'):
         suite = ET.parse(report).getroot()
         if not enabled and suite.get('name') == GROUP + '.ledgerling.StorageLifecycleTests':
@@ -162,11 +235,10 @@ def check_tests(target, enabled):
         require(all(suite.get(k) == '0' for k in ('errors', 'failures', 'skipped')), f'Unclean tests: {report.name}')
         cases = suite.findall('testcase')
         require(cases and len(cases) == int(suite.get('tests')), f'Incomplete suite: {report.name}')
-        counts[suite.get('name')] = len(cases)
-        if suite.get('name') == GROUP + '.ledgerling.TypedWorkflowTests':
-            projected = any(c.get('name') == 'completesProjectsAndRecordsOrderedEventReceipts' for c in cases)
-    require(projected, 'Missing passing workflow test exercising the bound Event projector')
-    return counts
+        suites[suite.get('name')] = sorted(c.get('name') for c in cases)
+    require('completesProjectsAndRecordsOrderedEventReceipts' in suites.get(WORKFLOW, []),
+            'Missing passing workflow test exercising the bound Event projector')
+    return suites
 
 
 def check_boot(target, version, identities):
@@ -178,6 +250,19 @@ def check_boot(target, version, identities):
         require(not leaks, f'Test/build dependencies in Boot JAR: {leaks}')
         runtime = boot.read(f'BOOT-INF/lib/{RUNTIME}-{version}.jar')
         require(hashlib.sha256(runtime).hexdigest() == identities[RUNTIME], 'Wrong packaged runtime')
+
+
+def check_project(result, evidence):
+    # Both Events must still own both writes, including in the rejection cases.
+    fields = dict(line.split('=', 1) for line in result.splitlines() if '=' in line)
+    roles = {f'PROJECTOR:{GROUP}.ledgerling.{event}' for event in ('ProjectApprovedEventV1', 'DeliveryStartedEventV1')}
+    projected = [fields[op + '.target'] for op in re.findall(r'^(operation\.\d+)\.effect=write$', result, re.M)
+                 if set(fields[op + '.roles'].split(',')) == roles]
+    require(sorted(projected) == ['project', 'shared_history'], 'Missing exclusive Project and history projection')
+    if evidence.name != 'remodelled':
+        control = (evidence.parent / 'remodelled/result.properties').read_text().splitlines()
+        for key in ('semantic-index', 'semantic-pack.checksum', 'authorisation.checksum'):
+            require(f'{key}={fields[key]}' in control, f'{key} changed alongside the extra write')
 
 
 def check_result(target, evidence, log, code, flag, rule, write, identities):
@@ -195,7 +280,7 @@ def check_result(target, evidence, log, code, flag, rule, write, identities):
         if not report.exists():
             return
     require(report.is_file(), 'Missing target/kernel-conformance/result.properties')
-    result = report.read_text()
+    result = report.read_text().replace(r'\:', ':')
     status = 'fail' if rule else 'pass'
     require(re.findall(r'^status=(.*)$', result, re.M) == [status], f'Expected status={status}')
     if rule:
@@ -207,16 +292,22 @@ def check_result(target, evidence, log, code, flag, rule, write, identities):
         require('origin=pinned' in result.splitlines() and all(
             f'{k}={v}' in result.splitlines() for k, v in identities.items()), 'Wrong producer identities')
         require(re.search(r'^verified-cases=[1-9]\d*$', result, re.M), 'No verified contract cases')
+    if evidence.name == 'remodelled' or write:
+        check_project(result, evidence)
     if rule == 'SK002':
-        owner, method, _ = WRITES[write]
+        owner, method, _, _ = WRITES[write]
         site = re.escape(f'{owner}.{method}')
         table = 'project' if write == 'project' else 'shared_history'
-        require(re.search(rf'SK002: .*{site}:\d+ calls JdbcTemplate\.update.*writes {table} .*use Kernel execution', log),
+        diagnostic = rf'SK002: .*{site}:\d+ calls JdbcTemplate\.update.*writes {table} .*use Kernel execution'
+        require(re.search(diagnostic, log) and re.search(diagnostic, result),
                 'Expected SK002 with the added write location, operation, table and remediation')
 
 
 def regression(work, output, version, identities):
     base = work / 'ledgerling'
+    pipeline = work / 'pipeline'
+    shutil.copytree(base, pipeline)
+    remodel(pipeline)
     settings = work / 'settings.xml'
     settings.write_text('<settings/>\n')
     baseline = None
@@ -227,7 +318,8 @@ def regression(work, output, version, identities):
         evidence = output / name
         evidence.mkdir()
         app = work / name
-        shutil.copytree(base, app)  # pristine src and POM, no target or previous proof
+        remodelled = name == 'remodelled' or write is not None
+        shutil.copytree(pipeline if remodelled else base, app)  # no target or previous proof
         mutate(app, name, write)
         shutil.copyfile(app / 'pom.xml', evidence / 'pom.xml')
         expected = identities.copy()
@@ -260,18 +352,28 @@ def regression(work, output, version, identities):
         if name == 'skipped':
             require(not list((target / 'surefire-reports').glob('TEST-*.xml')), 'Tests unexpectedly executed')
         elif name != 'missing-goal':
-            counts = check_tests(target, flag == 'true')
+            suites = check_tests(target, flag == 'true')
             storage = GROUP + '.ledgerling.StorageLifecycleTests'
             if baseline is None:
-                require(storage in counts, 'Missing opt-in storage tests')
-                baseline = counts
-            wanted = baseline if flag == 'true' else {k: v for k, v in baseline.items() if k != storage}
-            require(counts == wanted, 'Passing test suites differ from baseline')
-            (evidence / 'tests.txt').write_text(''.join(f'{k}: {v}\n' for k, v in sorted(counts.items())))
+                require(storage in suites, 'Missing opt-in storage tests')
+                baseline = suites
+            wanted = baseline.copy()
+            if remodelled:
+                # The only test delta is the domain vocabulary and one more
+                # workflow proof. Require that proof even on disabled builds.
+                wanted = {k: sorted(n.replace('Filing', 'Project') for n in names) for k, names in baseline.items()}
+                wanted[WORKFLOW] = sorted(wanted[WORKFLOW] + [PROJECT_TEST])
+            if flag != 'true':
+                del wanted[storage]
+            require(suites == wanted, f'{name}: passing test cases differ from expected baseline')
+            (evidence / 'tests.txt').write_text(''.join(f'{k}: {len(v)}\n' for k, v in sorted(suites.items())))
+            (evidence / 'cases.txt').write_text(''.join(
+                f'{suite}.{case}\n' for suite, cases in sorted(suites.items()) for case in cases))
         print(f'  OK (Maven {code})', flush=True)
         shutil.rmtree(app)
 
     run('baseline')
+    run('remodelled')
     with ThreadPoolExecutor(max_workers=3) as pool:
         jobs = [pool.submit(run, 'missing-goal', 'SK009'), pool.submit(run, 'skipped', 'SK009'),
                 pool.submit(run, 'presentation'), pool.submit(run, 'mismatched-hash', 'SK008'),

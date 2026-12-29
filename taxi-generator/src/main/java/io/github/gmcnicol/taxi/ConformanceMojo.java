@@ -46,9 +46,10 @@ public final class ConformanceMojo extends AbstractMojo {
         return Boolean.parseBoolean(session.getUserProperties().getProperty("kernel.conformance"));
     }
 
-    static void prepare(MavenProject project) throws IOException {
+    static void prepare(MavenProject project, boolean enabled) throws IOException {
+        // An incremental ordinary build must not leave yesterday's pass beside a different JAR.
         Files.deleteIfExists(Path.of(project.getBuild().getDirectory(), RESULT));
-        requireBinding(project);
+        if (enabled) requireBinding(project);
     }
 
     static void requireBinding(MavenProject project) {
@@ -167,9 +168,19 @@ public final class ConformanceMojo extends AbstractMojo {
         }
         if (Files.isDirectory(classes.resolve("db/application/migration"))) required.add("StorageLifecycleContract");
         report.setProperty("contracts", String.join(",", required));
-        int cases = ContractProof.verify(contracts.getFile().toPath(), Path.of(build.getTestOutputDirectory()),
-                Path.of(build.getDirectory()), session.getStartTime().toInstant(), required, generated.run());
-        report.setProperty("verified-cases", Integer.toString(cases));
+        var mappings = routes.isEmpty() ? java.util.Map.<String, String>of() : application.httpRegistrations();
+        var cases = ContractProof.verifiedCases(contracts.getFile().toPath(), Path.of(build.getTestOutputDirectory()),
+                Path.of(build.getDirectory()), session.getStartTime().toInstant(), required, generated.run(),
+                routes.isEmpty() ? "" : mappings.toString());
+        report.setProperty("verified-cases", Integer.toString(cases.size()));
+        for (int i = 0; i < cases.size(); i++) report.setProperty("verified-case." + i, cases.get(i));
+        int number = 0;
+        for (String route : new TreeSet<>(routes)) {
+            String key = "verified-route." + number++ + ".";
+            String request = route.substring("HTTP:".length());
+            report.setProperty(key + "request", request);
+            report.setProperty(key + "handler", mappings.get(request));
+        }
     }
 
     private void producer(Properties report, Properties expected, String id, Path file) throws IOException, MojoFailureException {

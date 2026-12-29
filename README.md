@@ -16,12 +16,12 @@ This builds and stages **matching packaged runtime + generator Maven artifacts**
 an isolated repository, generates a fresh consumer's Taxi bindings, packages/starts
 that consumer and runs real PostgreSQL/Cedar examples: a restricted relationship
 directory and independent practice staff/client visibility. No KIT source or
-unpublished acceptance-contract dependency. **This command proves local staging;
+acceptance-contract dependency. **This command proves local staging;
 it does not itself publish or prove registry availability.**
 
 - [Adoption guide](docs/getting-started.md): trusted authentication, ownership, runnable code and egress
 - [Sample source and checks](taxi-generator/src/it/adoption/README.md)
-- [Opt-in Maven conformance checks](docs/taxi-generator.md#opt-in-application-conformance) (reactor builds)
+- [Opt-in Maven conformance checks](docs/taxi-generator.md#opt-in-application-conformance) and [standalone regression](docs/conformance.md)
 - Contracts: [capabilities](docs/effective-capabilities.md), [reads](docs/authorised-reads.md),
   [collections](docs/authorised-collections.md), [final sends](docs/fenced-disclosures.md)
 - [Versions and migration](docs/migration-to-typed.md), [generator](docs/taxi-generator.md),
@@ -30,12 +30,13 @@ it does not itself publish or prove registry availability.**
 - [Architecture and downstream boundaries](docs/adr/0003-authorised-disclosure-review.md),
   [adversarial tests](docs/authorisation-contract-tests.md), [measured costs](docs/authorised-collection-measurements.md)
 
-Full verification: `./mvnw --batch-mode clean verify`. There are exactly two release
-artifacts: `io.github.gmcnicol:saas-kernel` and
-`io.github.gmcnicol:saas-kernel-taxi-generator`, same version. Signed, immutable
+Full verification: `./mvnw --batch-mode clean verify`. From 0.4.0 the same-version
+`io.github.gmcnicol` artifacts are `saas-kernel`, `saas-kernel-taxi-generator`
+and, for test scope only, `saas-kernel-acceptance-contract`. Signed, immutable
 releases use [GitHub Packages and the main-merge pipeline](docs/releasing.md), with
 an empty-repository consumer proof before the release receipt is published.
-See [0.3.3 build-once promotion](docs/releases/0.3.3.md),
+See [0.4.0 opt-in conformance](docs/releases/0.4.0.md),
+[0.3.3 build-once promotion](docs/releases/0.3.3.md),
 [0.3.2 advisory regressions and qualification reconciliation](docs/releases/0.3.2.md),
 [0.3.1 Cedar boundary and lifecycle fixes](docs/releases/0.3.1.md), and the
 [0.3.0 deployment-guard fix and connection budget](docs/releases/0.3.0.md).
