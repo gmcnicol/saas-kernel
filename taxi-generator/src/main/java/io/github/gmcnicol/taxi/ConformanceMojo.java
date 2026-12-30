@@ -42,6 +42,9 @@ public final class ConformanceMojo extends AbstractMojo {
     @Parameter(defaultValue = "${plugin.version}", readonly = true, required = true)
     private String pluginVersion;
 
+    @Parameter(defaultValue = "${plugin.artifacts}", readonly = true, required = true)
+    private java.util.List<Artifact> pluginArtifacts;
+
     static boolean enabled(MavenSession session) {
         return Boolean.parseBoolean(session.getUserProperties().getProperty("kernel.conformance"));
     }
@@ -142,7 +145,16 @@ public final class ConformanceMojo extends AbstractMojo {
         var expected = new Properties();
         String pins = session.getUserProperties().getProperty("kernel.conformance.identities");
         if (pins != null) {
-            try (var input = Files.newInputStream(Path.of(pins))) { expected.load(input); }
+            Path file = Path.of(pins).toRealPath();
+            if (file.startsWith(project.getBasedir().toPath().toRealPath())) {
+                throw new MojoFailureException("SK008: supply reviewed producer identities outside the Application module");
+            }
+            try (var input = Files.newInputStream(file)) { expected.load(input); }
+        }
+        // Capture all observed bytes even when the first expected pin disagrees.
+        report.setProperty(PLUGIN, PackageCheck.sha256(pluginFile()));
+        for (var artifact : java.util.List.of(runtime, contracts)) {
+            report.setProperty(artifact.getArtifactId(), PackageCheck.sha256(artifact.getFile().toPath()));
         }
         report.setProperty("origin", pins == null ? "reactor" : "pinned");
         producer(report, expected, PLUGIN, pluginFile());
@@ -154,12 +166,12 @@ public final class ConformanceMojo extends AbstractMojo {
         if (!"jar".equals(project.getPackaging()) || project.getArtifact().getFile() == null) {
             throw new MojoFailureException("SK008: package a plain or Spring Boot Application JAR before verification");
         }
-        PackageCheck.verify(project.getArtifact().getFile().toPath(), classes, runtime.getFile().toPath(), index, report);
+        var dependencies = DependencyCheck.verify(project, session, pluginArtifacts, runtime, index, report);
         var application = new ApplicationChecks(index, generated.basePackage());
         String review = System.getenv("KERNEL_CONFORMANCE_OPERATIONS");
         Path operations = review == null ? null : Path.of(review);
         if (operations != null) report.setProperty("review", PackageCheck.sha256(operations));
-        application.verify(classes, operations, report);
+        application.verify(classes, operations, report, dependencies);
         var required = new TreeSet<>(application.requiredContracts());
         var routes = application.protectedRoutes();
         if (!routes.isEmpty()) {
@@ -171,7 +183,7 @@ public final class ConformanceMojo extends AbstractMojo {
         var mappings = routes.isEmpty() ? java.util.Map.<String, String>of() : application.httpRegistrations();
         var cases = ContractProof.verifiedCases(contracts.getFile().toPath(), Path.of(build.getTestOutputDirectory()),
                 Path.of(build.getDirectory()), session.getStartTime().toInstant(), required, generated.run(),
-                routes.isEmpty() ? "" : mappings.toString());
+                routes.isEmpty() ? "" : mappings.toString(), application, index, report);
         report.setProperty("verified-cases", Integer.toString(cases.size()));
         for (int i = 0; i < cases.size(); i++) report.setProperty("verified-case." + i, cases.get(i));
         int number = 0;
@@ -184,8 +196,7 @@ public final class ConformanceMojo extends AbstractMojo {
     }
 
     private void producer(Properties report, Properties expected, String id, Path file) throws IOException, MojoFailureException {
-        String hash = PackageCheck.sha256(file);
-        report.setProperty(id, hash);
+        String hash = report.getProperty(id);
         if ("reactor".equals(report.getProperty("origin"))) {
             for (var module : session.getProjects()) {
                 if (GROUP.equals(module.getGroupId()) && id.equals(module.getArtifactId())
@@ -193,7 +204,9 @@ public final class ConformanceMojo extends AbstractMojo {
                         && Files.isSameFile(file, module.getArtifact().getFile().toPath())) return;
             }
         } else if (hash.equals(expected.getProperty(id))) return;
+        String pin = expected.getProperty(id, "");
         throw new MojoFailureException("SK008: cannot match " + id + ":" + pluginVersion
+                + " expected=" + (pin.matches("[a-f0-9]{64}") ? pin : "missing-or-invalid") + " actual=" + hash
                 + "; build producers with -am or supply trusted -Dkernel.conformance.identities=<file>");
     }
 

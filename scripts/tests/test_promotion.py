@@ -11,12 +11,13 @@ from test_release import RepositoryTest, release
 ROOT = Path(__file__).resolve().parents[2]
 
 
-class PromotionTests(RepositoryTest):
+class PromotionFixture(RepositoryTest):
     def candidate(self, version='0.4.0'):
         self.versions(version)
         self.assertTrue((ROOT / 'scripts/promote.py').is_file(), 'A promotion interface is required; main must not rebuild')
-        for name in ('release.py', 'promote.py'):
+        for name in ('release.py', 'promote.py', 'qualification.py', 'conformance_cases.py'):
             self.write('scripts/' + name, (ROOT / 'scripts' / name).read_bytes())
+        self.write('scripts/test-conformance.py', (ROOT / 'scripts/tests/consumer_double.py').read_bytes())
         base = self.commit()
         self.write('README.md', 'the reviewed candidate\n')
         head = self.commit()
@@ -51,7 +52,8 @@ if args[0]=='api':
     key='pulls' if '/pulls' in path else 'artifacts' if '/artifacts' in path else 'runs'
     print(json.dumps(json.loads(pathlib.Path(os.environ['METADATA']).read_text())[key]))
 elif args[:2]==['run','download']:
-    shutil.copytree(os.environ['PAYLOAD'],args[args.index('--dir')+1])
+    key='EVIDENCE' if args[args.index('--name')+1].startswith('kernel-qualification-') else 'PAYLOAD'
+    shutil.copytree(os.environ[key],args[args.index('--dir')+1])
 else:
     raise SystemExit('Unexpected GitHub command')
 ''')
@@ -63,14 +65,44 @@ else:
                             'CALLS': str(self.base / 'calls.jsonl'), 'PYTHONDONTWRITEBYTECODE': '1',
                             'PATH': str(binary) + os.pathsep + os.environ['PATH']}
 
+    def qualify(self, scenario=''):
+        self.evidence = self.base / 'evidence'
+        self.environment['EVIDENCE'] = str(self.evidence)
+        output = self.base / 'qualification-output'
+        env = dict(self.environment, GITHUB_SHA=self.build_sha, GITHUB_RUN_ID='123', GITHUB_RUN_ATTEMPT='1',
+                   GITHUB_EVENT_NAME='pull_request', PR_HEAD_SHA=self.metadata['pulls'][0]['head']['sha'],
+                   GITHUB_OUTPUT=str(output), SCENARIO=scenario)
+        self.run_git('checkout', '--detach', self.build_sha)
+        try:
+            result = subprocess.run([sys.executable, 'scripts/qualification.py', '--repository', str(self.base),
+                                     '--stage', str(self.directory), '--output', str(self.evidence)],
+                                    cwd=self.root, env=env, capture_output=True, text=True)
+        finally:
+            self.run_git('checkout', '--detach', self.main_sha)
+        self.assertNotIn('raw consumer output', result.stdout + result.stderr)
+        if scenario:
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(output.exists())
+            self.assertFalse(self.evidence.exists())
+            return
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        checksum = release.digest((self.evidence / 'qualification.json').read_bytes())
+        self.assertEqual(output.read_text(), 'checksum=' + checksum + '\n')
+        self.assertFalse(list(self.evidence.rglob('*.log')))
+        name = f'kernel-qualification-{self.build_sha}-1-{checksum}'
+        self.metadata['artifacts']['artifacts'].append({'id': 457, 'name': name, 'expired': False})
+
     def promote(self):
         (self.base / 'metadata.json').write_text(json.dumps(self.metadata))
         return subprocess.run([sys.executable, str(self.root / 'scripts/promote.py'), str(self.destination)],
                               cwd=self.root, env=self.environment, capture_output=True, text=True)
 
+
+class PromotionTests(PromotionFixture):
     def test_promotes_exact_premerge_bytes_when_main_has_the_same_tree_but_a_different_sha(self):
-        self.candidate()
+        self.candidate('0.4.1')
         original = {path.name: path.read_bytes() for path in self.directory.iterdir()}
+        self.qualify()
         for module in release.ARTIFACTS.values():
             shutil.rmtree(self.root / module / 'target')
             (self.root / module / '.flattened-pom.xml').unlink()

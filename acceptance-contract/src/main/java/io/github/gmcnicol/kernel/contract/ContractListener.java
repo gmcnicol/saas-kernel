@@ -25,9 +25,9 @@ public final class ContractListener implements TestExecutionListener {
     @Target(ElementType.METHOD)
     @interface Cases { String[] value(); }
 
-    private static final ThreadLocal<String> MAPPINGS = new ThreadLocal<>();
+    private static final ThreadLocal<String> OPERATIONS = new ThreadLocal<>();
 
-    static void observedMappings(String mappings) { MAPPINGS.set(mappings); }
+    static void observedOperations(String cases) { OPERATIONS.set(cases); }
 
     private final Map<String, StringBuilder> events = new HashMap<>();
     private Path pending;
@@ -51,7 +51,8 @@ public final class ContractListener implements TestExecutionListener {
             }
             Path library = Path.of(getClass().getProtectionDomain().getCodeSource().getLocation().toURI());
             inputs = "SK009-v1\n" + run + "\n" + build + "\n" + fingerprint(build.resolve("classes"))
-                    + "\n" + fingerprint(build.resolve("test-classes")) + "\n" + fingerprint(library) + "\n";
+                    + "\n" + fingerprint(build.resolve("test-classes")) + "\n" + fingerprint(library) + "\n"
+                    + TestClasspath.fingerprint() + "\n";
         } catch (IOException | java.net.URISyntaxException e) {
             throw new IllegalStateException("Cannot bind Kernel test evidence", e);
         }
@@ -76,8 +77,8 @@ public final class ContractListener implements TestExecutionListener {
         var segment = id.getLastSegment();
         String child = segment.getType().equals("dynamic-test") ? segment.getValue() + ":" + test.getDisplayName() : "";
         if (owner == HttpRouteContract.class) {
-            child = MAPPINGS.get();
-            MAPPINGS.remove();
+            child = OPERATIONS.get();
+            OPERATIONS.remove();
         }
         events.computeIfAbsent(source.getClassName(), ignored -> new StringBuilder(inputs))
                 .append(source.getClassName()).append('\t').append(owner.getName()).append('#').append(source.getMethodName())

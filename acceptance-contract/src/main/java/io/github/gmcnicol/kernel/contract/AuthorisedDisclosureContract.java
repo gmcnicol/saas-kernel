@@ -360,6 +360,45 @@ public interface AuthorisedDisclosureContract<P> {
         assertThat(delivered).isEmpty();
     }
 
+    @Test default void delayedWorkerRetryRechecksTheOriginalLineageBeforeAnySecondEffect() {
+        for (String mode : List.of("revoke", "source", "expired", "tenant", "actor")) {
+            var f = disclosureFixture();
+            var r = f.request();
+            var prepared = disclosures().prepare(r, f.source(), "export", Duration.ofSeconds(30));
+            var answer = disclosures().derive(prepared, r, "export", f.source(), json(), (bytes, out) -> {
+                assertThat(text(bytes)).isEqualTo(f.json());
+                out.write("PRIVATE-WORKER-ANSWER".getBytes(StandardCharsets.UTF_8));
+            });
+            var current = new java.util.concurrent.atomic.AtomicReference<>(r);
+            var attempts = new ArrayList<String>();
+            var delivered = new ArrayList<DisclosureBytes>();
+            Runnable job = () -> disclosures().send(answer, current.get(), "export", f.source(), bytes -> {
+                attempts.add("entered");
+                if (attempts.size() == 1) throw new java.io.IOException("temporary outage");
+                delivered.add(bytes);
+            });
+            var queue = new ArrayDeque<Runnable>();
+            queue.add(job);
+            assertThatThrownBy(queue.remove()::run).isExactlyInstanceOf(AuthorisationDeniedException.class).hasNoCause();
+            assertThat(attempts).containsExactly("entered");
+            queue.add(job);
+            advanceDisclosureClock(mode.equals("expired") ? 30 : 1);
+            switch (mode) {
+                case "revoke" -> f.change().accept(Change.REVOKE);
+                case "source" -> f.change().accept(Change.VALUE);
+                case "tenant", "actor" -> current.set(new ReadRequest<>(
+                        mode.equals("tenant") ? r.tenantId() + "-other" : r.tenantId(),
+                        mode.equals("actor") ? new Principal(r.principal().type(), "other") : r.principal(),
+                        r.scope(), r.type(), r.fields(), r.bundleId(), r.bundleChecksum(), r.limits()));
+            }
+            assertThatThrownBy(queue.remove()::run).isExactlyInstanceOf(AuthorisationDeniedException.class)
+                    .hasMessage("Authorisation denied").hasNoCause();
+            assertThat(attempts).as("no destination callback on retry: %s", mode).containsExactly("entered");
+            assertThat(delivered).isEmpty();
+            assertThat(queue).isEmpty();
+        }
+    }
+
     @Test default void bufferedProviderResponseCannotOutliveOriginalSourceAuthority() {
         var f = disclosureFixture();
         var prepared = disclosures().prepare(f.request(), f.source(), "assistant", Duration.ofSeconds(30));

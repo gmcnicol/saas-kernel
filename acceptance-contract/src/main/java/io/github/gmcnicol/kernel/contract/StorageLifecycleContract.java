@@ -27,6 +27,8 @@ public interface StorageLifecycleContract {
                   String marker, String markerOwner) {}
 
     Scope scope();
+    Class<?> application();
+    List<HttpRouteContract.Registration> storageRoutes();
     List<Sample> samples();
     Kernel kernel();
     SemanticBindings bindings();
@@ -38,12 +40,14 @@ public interface StorageLifecycleContract {
     @Test
     default void cleanInstallAndSupportedPredecessorsMatchReviewedStorage() {
         var clean = database();
+        var review = StorageReview.reviewed(this, samples());
+        review.migrations(clean, scope().migrationChecksums());
         isolated(reference -> {
-            StorageUpgrade.kernel(reference, "latest");
+            StorageUpgrade.kernel(reference, "5");
             StorageSchema.verifyClean(reference, clean, scope());
         });
         var schema = StorageSchema.observe(clean);
-        var required = StorageSchema.predecessors(clean, scope().migrationChecksums());
+        var required = review.predecessors();
         var completed = new HashSet<String>();
         for (var version : required) isolated(db -> {
             StorageUpgrade.kernel(db, "5");
@@ -51,21 +55,38 @@ public interface StorageLifecycleContract {
             // Before projected storage exists no live subject can own a recovered record.
             boolean live = db.queryForObject("SELECT to_regclass(?) IS NOT NULL", Boolean.class, scope().projection());
             var samples = samples();
+            StorageUpgrade.requireDrain(db, samples.getFirst());
             var intents = samples.stream().map(sample -> {
                 String tenant = sample.column();
                 if (live) seed(db, sample, tenant, "prior");
-                return StorageUpgrade.succeeded(db, sample, tenant, "prior");
+                return StorageUpgrade.legacy(db, sample, tenant, "prior", "SUCCEEDED");
             }).toList();
+            UUID historical = StorageUpgrade.legacy(db, samples.getFirst(), "erased", "prior", "SUCCEEDED");
             StorageUpgrade.application(db, "latest");
             StorageUpgrade.kernel(db, "latest");
+            review.migrations(db, scope().migrationChecksums());
             StorageSchema.verify(schema, StorageSchema.observe(db));
             for (int i = 0; i < samples.size(); i++) {
                 var sample = samples.get(i);
-                assertEquals("SUCCEEDED", db.queryForObject("SELECT status FROM kernel.typed_intent WHERE id = ?",
-                        String.class, intents.get(i)), "SK007 retain legacy Intent reference after V" + version);
-                history(db, sample, sample.column(), intents.get(i), live ? Boolean.TRUE : null);
-                ownership(db, sample, live ? sample.markerOwner() : null);
+                String tenant = sample.column();
+                StorageUpgrade.references(db, intents.get(i), sample, tenant, version);
+                history(db, sample, tenant, intents.get(i), live ? Boolean.TRUE : null);
+                if (live) {
+                    var owners = new StorageOwnership(db, scope(), sample, tenant);
+                    owners.verify(db, true, true);
+                    erase(db, tenant, "prior");
+                    history(db, sample, tenant, intents.get(i), null);
+                    owners.verify(db, false, false);
+                    StorageUpgrade.references(db, intents.get(i), sample, tenant, version);
+                }
             }
+            StorageUpgrade.references(db, historical, samples.getFirst(), "erased", version);
+            history(db, samples.getFirst(), "erased", historical, null);
+            history(db, samples.getFirst(), "unfinished", null, null);
+            StorageUpgrade.restart(db, this, application -> {
+                application.exercise(db, false);
+                application.exercise(db, true);
+            });
             completed.add(version);
         });
         StorageSchema.requireUpgrades(required, completed);
@@ -73,30 +94,32 @@ public interface StorageLifecycleContract {
 
     @Test
     default void promotesPendingInputAndRetainsOnlyReferencesAfterErasure() {
-        exercise(false);
+        exercise(database(), false);
     }
 
     @Test
     default void staleInputIsRemovedWithoutHistory() {
-        exercise(true);
+        exercise(database(), true);
     }
 
-    private void exercise(boolean stale) {
-        var db = database();
+    @Test
+    default void storageOnlyLifecycleHasNoUnverifiedEndpoint() {
+        StorageReview.reviewed(this, samples()).storageOnly(storageRoutes());
+    }
+
+    private void exercise(JdbcTemplate db, boolean stale) {
         var scope = scope();
         var samples = samples();
-        assertFalse(samples.isEmpty(), "SK005 missing Application input");
-        var actions = samples.stream().map(sample -> sample.payload().actionType().qualifiedName()).sorted().toList();
-        assertEquals(bindings().actions().stream().map(action -> action.qualifiedName()).sorted().toList(), actions,
-                "SK005 require a lifecycle case per bound Action");
+        StorageReview.reviewed(this, samples);
         for (var sample : samples) {
             String tenant = UUID.randomUUID().toString(), subject = UUID.randomUUID().toString();
             seed(db, sample, tenant, subject);
+            var owners = new StorageOwnership(db, scope, sample, tenant);
             UUID offer = offer(sample, tenant, subject);
             UUID id = UUID.randomUUID();
             assertEquals(IntentStatus.PENDING, kernel().accept(offer, id, sample.payload()).status());
             history(db, sample, tenant, id, false);
-            ownership(db, sample, sample.markerOwner());
+            owners.verify(db, true, true);
             if (stale) assertEquals(1, db.update("UPDATE " + scope.projection()
                     + " SET state_version = state_version + 1 WHERE tenant_id = ?", tenant));
             var result = kernel().processNext(Instant.now()).orElseThrow();
@@ -105,57 +128,53 @@ public interface StorageLifecycleContract {
             assertEquals(2L, db.queryForObject("SELECT state_version FROM " + scope.projection()
                     + " WHERE tenant_id = ? AND " + scope.subject() + " = ?", Long.class, tenant, subject),
                     "SK007 Projected State at " + scope.projection());
+            assertEquals(result.status(), kernel().accept(offer, id, sample.payload()).status(),
+                    "SK005 replay at kernel.typed_intent; reconcile without duplicating input");
             history(db, sample, tenant, id, stale ? null : Boolean.TRUE);
-            ownership(db, sample, stale && sample.markerOwner().equals(scope.history()) ? null : sample.markerOwner());
-            assertEquals(1, db.update("DELETE FROM " + scope.projection() + " WHERE tenant_id = ? AND "
-                    + scope.subject() + " = ?", tenant, subject));
+            owners.verify(db, true, !stale);
+            var receipts = kernel().findIntentEvents(tenant, id);
+            erase(db, tenant, subject);
             history(db, sample, tenant, id, null);
-            ownership(db, sample, null);
+            owners.verify(db, false, false);
             var events = kernel().findIntentEvents(tenant, id);
-            assertEquals(stale ? 0 : 1, events.size(), "SK005 reference-only Execution Receipt");
+            assertTrue(receipts.equals(events) && events.size() == (stale ? 0 : 1),
+                    "SK005 reference-only Execution Receipt at kernel.typed_event; preserve references after erasure");
             if (!stale) assertEquals(sample.payload().actionType().eventTypes().getFirst().qualifiedName(),
                     events.getFirst().eventType());
         }
     }
 
-    // Neither fixture exposes an Action-history export API. Check the runtime-visible extract separately
-    // from the administrator's durable rows. Never include a value in diagnostics.
+    private void erase(JdbcTemplate db, String tenant, String subject) {
+        assertEquals(1, db.update("DELETE FROM " + scope().projection() + " WHERE tenant_id = ? AND "
+                + scope().subject() + " = ?", tenant, subject),
+                "SK007 erasure at public." + scope().projection() + "; delete only the selected subject");
+    }
+
+    // Storage-level proof only. Never include a value in diagnostics.
     private void history(JdbcTemplate db, Sample sample, String tenant, UUID id, Boolean applied) {
         String table = scope().history();
         var rows = db.query("SELECT " + sample.column() + ", " + scope().applied() + ", intent_id FROM " + table
                         + " WHERE tenant_id = ?",
                 (row, n) -> sample.value().equals(row.getObject(1)) && row.getObject(2).equals(applied)
                         && id.equals(row.getObject(3)), tenant);
-        assertEquals(applied == null ? List.of() : List.of(true), rows, "SK005 pending/applied ownership at " + table);
+        assertEquals(applied == null ? List.of() : List.of(true), rows,
+                "SK005 pending/applied ownership at public." + table + "." + sample.column() + "; retain one row per Intent");
+        extract(db, sample, tenant, id, applied);
+    }
+
+    private void extract(JdbcTemplate db, Sample sample, String tenant, UUID id, Boolean applied) {
+        String table = scope().history();
         new TransactionTemplate(new DataSourceTransactionManager(db.getDataSource())).executeWithoutResult(tx -> {
             db.execute("SET LOCAL ROLE kernel_runtime");
             db.queryForObject("SELECT set_config('kernel.tenant_id', ?, true)", String.class, tenant);
-            var extract = db.query("SELECT " + sample.column() + " FROM " + table
-                            + " WHERE tenant_id = ? AND (" + scope().applied() + ") LIMIT 2",
-                    (row, n) -> sample.value().equals(row.getObject(1)), tenant);
+            // No WHERE tenant_id: independently exercise RLS, including a real other-tenant canary.
+            var extract = db.query("SELECT tenant_id, intent_id, " + sample.column() + " FROM " + table
+                            + " WHERE (" + scope().applied() + ") LIMIT 2",
+                    (row, n) -> tenant.equals(row.getString(1)) && id.equals(row.getObject(2))
+                            && sample.value().equals(row.getObject(3)));
             assertEquals(Boolean.TRUE.equals(applied) ? List.of(true) : List.of(), extract,
-                    "SK007 applied history extract at " + table);
+                    "SK007 applied history extract at public." + table + "; enforce tenant isolation and omit pending input");
         });
-    }
-
-    private static void ownership(JdbcTemplate db, Sample sample, String owner) {
-        // Hold a single admin connection for the scan, including uncommitted negative fixtures.
-        new TransactionTemplate(new DataSourceTransactionManager(db.getDataSource())).executeWithoutResult(tx ->
-                scan(db, sample, owner));
-    }
-
-    private static void scan(JdbcTemplate db, Sample sample, String owner) {
-        var tables = db.queryForList("""
-                SELECT format('%I.%I', schemaname, tablename) FROM pg_tables
-                WHERE schemaname !~ '^pg_' AND schemaname <> 'information_schema'
-                """, String.class);
-        if (owner != null) assertTrue(tables.contains("public." + owner), "SK005 missing owner " + owner);
-        for (String table : tables) {
-            long copies = db.queryForObject("SELECT coalesce(sum(cardinality(string_to_array(to_jsonb(t)::text, ?)) - 1), 0) FROM "
-                    + table + " t", Long.class, sample.marker());
-            assertEquals(table.equals("public." + owner) ? 1L : 0L, copies,
-                    "SK005 payload ownership at " + table + "; retain only references outside the Application owner");
-        }
     }
 
     @Test
@@ -164,9 +183,10 @@ public interface StorageLifecycleContract {
         var sample = samples().getFirst();
         String tenant = UUID.randomUUID().toString();
         seed(db, sample, tenant, "subject");
+        var owners = new StorageOwnership(db, scope(), sample, tenant);
         var intent = kernel().accept(offer(sample, tenant, "subject"), UUID.randomUUID(), sample.payload());
         assertEquals(intent.id(), kernel().processNext(Instant.now()).orElseThrow().id());
-        ownership(db, sample, sample.markerOwner());
+        owners.verify(db, true, true);
         new TransactionTemplate(new DataSourceTransactionManager(db.getDataSource())).executeWithoutResult(tx -> {
             tx.setRollbackOnly();
             unsupported(db, "public.parallel_history", "CREATE TABLE parallel_history (body jsonb)");
@@ -177,7 +197,12 @@ public interface StorageLifecycleContract {
             unsupported(db, "duplicate_payload", "CREATE TRIGGER duplicate_payload AFTER UPDATE ON "
                     + sample.markerOwner() + " FOR EACH ROW EXECUTE FUNCTION copy_history()");
             assertEquals(1, db.update("UPDATE " + sample.markerOwner() + " SET tenant_id = tenant_id WHERE tenant_id = ?", tenant));
-            rejects("SK005", "public.parallel_history", () -> ownership(db, sample, sample.markerOwner()));
+            rejects("SK005", "public.parallel_history.body", () -> owners.verify(db, true, true));
+            unsupported(db, "column public." + scope().history() + ".hidden", "ALTER TABLE " + scope().history() + " ADD COLUMN hidden text");
+            unsupported(db, "constraint public." + scope().history() + " extra_check",
+                    "ALTER TABLE " + scope().history() + " ADD CONSTRAINT extra_check CHECK (true)");
+            unsupported(db, "index public." + scope().history() + " extra_index",
+                    "CREATE INDEX extra_index ON " + scope().history() + " (intent_id)");
             unsupported(db, "public.raw_history", "CREATE VIEW raw_history AS SELECT * FROM " + scope().history());
             unsupported(db, "kernel_runtime", "GRANT UPDATE ON " + scope().history() + " TO kernel_runtime");
             unsupported(db, "role kernel_runtime", "ALTER ROLE kernel_runtime BYPASSRLS");
@@ -186,11 +211,44 @@ public interface StorageLifecycleContract {
     }
 
     @Test
+    default void rejectsLeakedExtractAndIncompleteErasure() {
+        var db = database();
+        var sample = samples().getFirst();
+        String tenant = UUID.randomUUID().toString();
+        seed(db, sample, tenant, "subject");
+        var owners = new StorageOwnership(db, scope(), sample, tenant);
+        UUID id = UUID.randomUUID();
+        kernel().accept(offer(sample, tenant, "subject"), id, sample.payload());
+        assertEquals(id, kernel().processNext(Instant.now()).orElseThrow().id());
+        extract(db, sample, "other", id, null);
+        new TransactionTemplate(new DataSourceTransactionManager(db.getDataSource())).executeWithoutResult(tx -> {
+            tx.setRollbackOnly();
+            db.execute("ALTER TABLE " + scope().history() + " DISABLE ROW LEVEL SECURITY");
+            rejects("SK007", "applied history extract at public." + scope().history(),
+                    () -> extract(db, sample, "other", id, null));
+            db.execute("RESET ROLE");
+            db.execute("CREATE TABLE hidden_copy AS SELECT encode(convert_to(" + sample.column()
+                    + "::text, 'UTF8'), 'base64') AS encoded FROM " + scope().history());
+            rejects("SK005", "public.hidden_copy.encoded", () -> owners.verify(db, true, true));
+            erase(db, tenant, "subject");
+            rejects("SK005", "public.hidden_copy.encoded", () -> owners.verify(db, false, false));
+        });
+        erase(db, tenant, "subject");
+        owners.verify(db, false, false);
+    }
+
+    @Test
     default void rejectsMissingUpgradeProof() {
-        var required = StorageSchema.predecessors(database(), scope().migrationChecksums());
+        var review = StorageReview.reviewed(this, samples());
+        var required = review.predecessors();
         var partial = new HashSet<>(required);
         partial.remove(required.getLast());
         rejects("SK007", "V" + required.getLast(), () -> StorageSchema.requireUpgrades(required, partial));
+        partial.add("0");
+        rejects("SK007", "unsupported predecessor Application V0", () -> StorageSchema.requireUpgrades(required, partial));
+        var checksums = new java.util.ArrayList<>(scope().migrationChecksums());
+        checksums.set(0, 0);
+        rejects("SK007", "changed Application migration V1__", () -> review.migrations(database(), checksums));
     }
 
     private static void unsupported(JdbcTemplate db, String location, String ddl) {

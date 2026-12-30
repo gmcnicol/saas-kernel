@@ -7,9 +7,11 @@ third-party Maven cache. No reactor build, install, signing or publication.
 python3 scripts/test-conformance.py --repository ~/.m2/repository --output /tmp/kc
 """
 import argparse
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
+import json
 import os
+import uuid
 from pathlib import Path
 import re
 import shlex
@@ -50,12 +52,13 @@ def seed(source, repository):
     require(not (repository / GROUP_PATH).exists(), 'Seed contains Kernel artefacts')
 
 
-def stage(repository, version, output):
+def stage(repository, version, output, bundle=None):
     identities = {}
     sums = []
     for module, artifact in MODULES.items():
-        pom = ROOT / module / '.flattened-pom.xml'
-        jar = ROOT / module / 'target' / f'{artifact}-{version}.jar'
+        base = f'{artifact}-{version}'
+        pom = bundle / (base + '.pom') if bundle else ROOT / module / '.flattened-pom.xml'
+        jar = (bundle or ROOT / module / 'target') / (base + '.jar')
         model = ET.parse(pom).getroot()
         gav = {'groupId': GROUP, 'artifactId': artifact, 'version': version}
         require(model.find(POM + 'parent') is None and all(
@@ -83,8 +86,8 @@ def stage(repository, version, output):
     return identities
 
 
-def consumer(directory, reactor, version):
-    source = ROOT / 'applications/ledgerling'
+def consumer(directory, reactor, version, application='ledgerling'):
+    source = ROOT / 'applications' / application
     shutil.copytree(source / 'src', directory / 'src')
     # Keep the wrapper's project base outside the checkout as well as cwd and -f.
     wrapper = Path('.mvn/wrapper')
@@ -294,7 +297,7 @@ def check_result(target, evidence, log, code, flag, rule, write, identities):
         require(re.search(r'^verified-cases=[1-9]\d*$', result, re.M), 'No verified contract cases')
     if evidence.name == 'remodelled' or write:
         check_project(result, evidence)
-    if rule == 'SK002':
+    if rule == 'SK002' and write:
         owner, method, _, _ = WRITES[write]
         site = re.escape(f'{owner}.{method}')
         table = 'project' if write == 'project' else 'shared_history'
@@ -303,36 +306,89 @@ def check_result(target, evidence, log, code, flag, rule, write, identities):
                 'Expected SK002 with the added write location, operation, table and remediation')
 
 
-def regression(work, output, version, identities):
+def standalone_tests(target):
+    names = []
+    for path in target.glob('*-reports/TEST-*.xml'):
+        suite = ET.parse(path).getroot()
+        require(all(suite.get(k) == '0' for k in ('errors', 'failures', 'skipped')), f'Unclean suite: {path.name}')
+        names.extend(case.get('classname') + '.' + case.get('name') for case in suite.findall('testcase'))
+    return sorted(names)
+
+
+def rejected(name, target, log, details):
+    if name == 'missing-goal':
+        require('SK009: bind' in log and 'conformance to verify' in log, 'Missing binding was not diagnosed')
+        return 'SK009: bind generate to generate-sources and conformance to verify once each'
+    suite = 'StorageLifecycleTests' if name in ('migration-tamper', 'second-owner') else 'ApplicationBootTests'
+    report = target / 'surefire-reports' / f'TEST-{GROUP}.ledgerling.{suite}.xml'
+    root = ET.parse(report).getroot()
+    failed, = root.findall('testcase[failure]')
+    message = failed.find('failure').get('message', '')
+    require(all(token in message and token in log for token in details),
+            f'{name}: expected explicit contract assertion in {report.name}')
+    run = root.find("properties/property[@name='kernel.conformance.runId']").get('value')
+    proof = target / 'kernel-conformance/proof' / run / f'{GROUP}.ledgerling.{suite}.sha256'
+    require(re.fullmatch('[a-f0-9]{64}', proof.read_text()), 'Missing failing suite transcript')
+    # Do not retain the actual response, arbitrary assertion text or raw test XML.
+    return f'{GROUP}.ledgerling.{suite}.{failed.get("name")}: ' + ' '.join(details), run, proof.read_text()
+
+
+def regression(work, output, version, identities, reactor, library):
+    import conformance_fixtures as fixtures
+    from conformance_cases import CASES, REQUIRED_DETAILS
+
     base = work / 'ledgerling'
     pipeline = work / 'pipeline'
     shutil.copytree(base, pipeline)
     remodel(pipeline)
     settings = work / 'settings.xml'
     settings.write_text('<settings/>\n')
-    baseline = None
+    repository = work / 'local-repository'
+    results = {}
 
-    def run(name, rule=None, *, write=None, flag='true'):
-        nonlocal baseline
-        print(f'{name}: expecting {rule or "success"}', flush=True)
+    def run(name):
+        status, rule, count = CASES[name]
+        details = REQUIRED_DETAILS.get(name, ())
+        print(f'{name}: expecting {rule or status}', flush=True)
         evidence = output / name
         evidence.mkdir()
-        app = work / name
-        remodelled = name == 'remodelled' or write is not None
-        shutil.copytree(pipeline if remodelled else base, app)  # no target or previous proof
-        mutate(app, name, write)
+        variant = name.removesuffix('-false').removesuffix('-omitted')
+        flag = None if name.endswith('-omitted') or name == 'adoption' else ('false' if status == 'disabled' else 'true')
+        write = variant if variant in WRITES else None
+        dependency = variant.startswith('dependency-')
+        remodelled = name == 'remodelled' or write is not None or dependency
+        source = pipeline if remodelled else base
+        directory = work / {'incremental-disabled': 'baseline', 'stale': 'presentation'}.get(name, name)
+        app = directory / 'application'
+        if name == 'adoption':
+            shutil.copytree(ROOT / 'taxi-generator/src/it/adoption', app, ignore=shutil.ignore_patterns('target'))
+            fixtures.replace(app / 'pom.xml', '@project.version@', version)
+            shutil.copytree(base / '.mvn', app / '.mvn')
+        elif name == 'crm':
+            consumer(app, reactor, version, 'keep-in-touch-crm')
+        elif name not in ('incremental-disabled', 'stale'):
+            shutil.copytree(source, app)
+            mutate(app, variant, write)
+            if dependency:
+                fixtures.external_module(app, WRITES.get(variant.removeprefix('dependency-')))
+            fixtures.mutate(app, variant)
+            fixtures.evidence_diff(source, app, evidence / 'fixture.patch')
         shutil.copyfile(app / 'pom.xml', evidence / 'pom.xml')
         expected = identities.copy()
-        if name.startswith('mismatched-hash'):
-            expected[CONTRACT] = '0' * 64
-        identity_file = evidence / 'identities.properties'
-        identity_file.write_text(''.join(f'{k}={v}\n' for k, v in expected.items()))
-        command = [str(ROOT / 'mvnw'), '-B', '-ntp', '-o', '-s', str(settings), '-f', str(app / 'pom.xml'),
-                   f'-Dmaven.repo.local={work / "repository"}', f'-Dkernel.conformance.identities={identity_file}',
-                   '-Dstyle.color=never']
+        wrong = {'mismatched-hash': CONTRACT, 'wrong-generator': PLUGIN, 'wrong-runtime': RUNTIME}.get(variant)
+        if wrong:
+            expected[wrong] = '0' * 64
+        pins = evidence / 'identities.properties'
+        pins.write_text(''.join(f'{k}={v}\n' for k, v in expected.items()))
+        command = [str(ROOT / 'mvnw'), '-B', '-ntp', '-o', '-s', str(settings), '-f',
+                   str((directory if dependency else app) / 'pom.xml'), f'-Dmaven.repo.local={repository}', '-Dstyle.color=never']
+        if name == 'adoption':
+            command += ['-Dkernel.authorisation.read-evaluator=prepared', '-DargLine=--enable-native-access=ALL-UNNAMED']
+        else:
+            command.append(f'-Dkernel.conformance.identities={pins}')
         if flag is not None:
             command.append(f'-Dkernel.conformance={flag}')
-        if name == 'skipped':
+        if name in ('skipped', 'stale'):
             command.append('-DskipTests')
         command.append('verify')
         env = dict(os.environ, MAVEN_BASEDIR=str(app), MAVEN_SKIP_RC='true', MAVEN_ARGS='')
@@ -343,53 +399,105 @@ def regression(work, output, version, identities):
         (evidence / 'exit-code').write_text(f'{code}\n')
         log = log_file.read_text(errors='replace')
         target = app / 'target'
-        check_result(target, evidence, log, code, flag, rule, write, identities)
+        report = target / 'kernel-conformance/result.properties'
+        require(code == (1 if rule else 0), f'{name}: unexpected Maven exit {code}, expected {rule or status}')
         goals = re.findall(r'--- saas-kernel-taxi(?:-generator)?:' + re.escape(version) + r':(generate|conformance) ', log)
-        wanted = ['generate'] if name == 'missing-goal' else ['generate', 'conformance']
-        require(goals == wanted, f'Expected {wanted} from staged plugin, got {goals}')
-        if name != 'missing-goal':
-            check_boot(target, version, identities)
-        if name == 'skipped':
-            require(not list((target / 'surefire-reports').glob('TEST-*.xml')), 'Tests unexpectedly executed')
-        elif name != 'missing-goal':
+        wanted = ['generate'] if name == 'adoption' or status == 'rejected' else ['generate', 'conformance']
+        require(goals == wanted, f'{name}: expected {wanted} from staged plugin, got {goals}')
+        detail = run_id = report_hash = ''
+        if status == 'rejected':
+            require(not report.exists() and CLAIM not in log, f'{name}: unexpected verdict')
+            failure = rejected(name, target, log, (rule, *details))
+            if name == 'missing-goal':
+                detail = failure
+            else:
+                detail, run_id, report_hash = failure
+        else:
+            check_result(target, evidence, log, code, flag, rule, write, identities)
+            if report.exists():
+                text = report.read_text().replace(r'\:', ':').replace(r'\=', '=')
+                fields = dict(line.split('=', 1) for line in text.splitlines() if '=' in line)
+                run_id = fields['run']
+                report_hash = hashlib.sha256(report.read_bytes()).hexdigest()
+                detail = fields.get('diagnostic', '')
+                require(all(fragment in detail and fragment in log for fragment in details),
+                        f'{name}: expected site, target and remediation {details}')
+                if name == 'crm':
+                    require('storedProjection' not in detail and detail.count('SK002:') == 2 and detail.count('SK003:') == 1,
+                            'Expected only the known direct inserts and raw CRM listing')
+                if dependency:
+                    check_project(text, evidence)
+                    require('acceptance.fixture:operation-helper:1' in text, 'External dependency was not inventoried')
+            if name == 'adoption':
+                require(not (repository / GROUP_PATH / CONTRACT).exists(), 'Ordinary adoption resolved the test library')
+            elif name != 'crm':
+                check_boot(target, version, identities)
+            if name.startswith('package-'):
+                require('Changed packaged ' in log, 'Packaging mutation did not execute')
+        names = []
+        if name in ('skipped', 'stale'):
+            require('Tests run:' not in log and bool(list((target / 'surefire-reports').glob('TEST-*.xml'))) == (name == 'stale'),
+                    'Expected skipped tests with prior reports only for the incremental case')
+        elif name in ('adoption', 'crm'):
+            names = standalone_tests(target)
+            if name == 'crm':
+                require(sum('.ApplicationAssemblyIT.' in n for n in names) == 12, 'Missing CRM integration tests')
+        elif status == 'rejected' and count:
+            cases = [case for path in target.glob('surefire-reports/TEST-*.xml')
+                     for case in ET.parse(path).findall('testcase')]
+            require(len(cases) == count + 1, f'{name}: unexpected test inventory')
+            names = sorted(case.get('classname') + '.' + case.get('name') for case in cases
+                           if not any(case.find(tag) is not None for tag in ('failure', 'error', 'skipped')))
+        elif status != 'rejected':
             suites = check_tests(target, flag == 'true')
+            names = sorted(f'{suite}.{case}' for suite, cases in suites.items() for case in cases)
             storage = GROUP + '.ledgerling.StorageLifecycleTests'
-            if baseline is None:
+            if name == 'baseline':
                 require(storage in suites, 'Missing opt-in storage tests')
-                baseline = suites
+                baseline.update(suites)
             wanted = baseline.copy()
             if remodelled:
-                # The only test delta is the domain vocabulary and one more
-                # workflow proof. Require that proof even on disabled builds.
-                wanted = {k: sorted(n.replace('Filing', 'Project') for n in names) for k, names in baseline.items()}
+                wanted = {k: sorted(n.replace('Filing', 'Project') for n in methods) for k, methods in baseline.items()}
                 wanted[WORKFLOW] = sorted(wanted[WORKFLOW] + [PROJECT_TEST])
             if flag != 'true':
                 del wanted[storage]
             require(suites == wanted, f'{name}: passing test cases differ from expected baseline')
             (evidence / 'tests.txt').write_text(''.join(f'{k}: {len(v)}\n' for k, v in sorted(suites.items())))
-            (evidence / 'cases.txt').write_text(''.join(
-                f'{suite}.{case}\n' for suite, cases in sorted(suites.items()) for case in cases))
-        print(f'  OK (Maven {code})', flush=True)
-        shutil.rmtree(app)
+        require(len(names) == len(set(names)) == count, f'{name}: expected {count} distinct passing tests, got {len(names)}')
+        (evidence / 'cases.txt').write_text(''.join(n + '\n' for n in names))
+        results[name] = dict(status=status, rule=rule, tests=len(names), exit=code, detail=detail, run=run_id, report=report_hash)
+        print(f'{name}: OK (Maven {code}, {len(names)} passing tests)', flush=True)
+        if name == 'presentation':
+            run('stale')
+        elif name != 'baseline':
+            shutil.rmtree(directory)
 
+    baseline = {}
+    # Before any opted-in run the acceptance library is physically absent, even from the local cache.
+    run('adoption')
+    library.rename(repository / GROUP_PATH / CONTRACT)
     run('baseline')
-    run('remodelled')
     with ThreadPoolExecutor(max_workers=3) as pool:
-        jobs = [pool.submit(run, 'missing-goal', 'SK009'), pool.submit(run, 'skipped', 'SK009'),
-                pool.submit(run, 'presentation'), pool.submit(run, 'mismatched-hash', 'SK008'),
-                pool.submit(run, 'mismatched-hash-false', flag='false')]
-        for write in WRITES:
-            jobs.append(pool.submit(run, write, 'SK002', write=write))
-            jobs.append(pool.submit(run, write + '-omitted', write=write, flag=None))
-            jobs.append(pool.submit(run, write + '-false', write=write, flag='false'))
-        for job in jobs:
-            job.result()
+        incremental = pool.submit(run, 'incremental-disabled')
+        crm = pool.submit(run, 'crm')
+        run('remodelled')
+        jobs = [pool.submit(run, name) for name in CASES
+                if name not in ('adoption', 'baseline', 'incremental-disabled', 'crm', 'remodelled', 'stale')]
+        try:
+            for job in as_completed([incremental, crm, *jobs]):
+                job.result()
+        finally:
+            for job in jobs:
+                job.cancel()
+    return results
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('--repository', type=Path, required=True, help='populated local Maven repository (read only)')
-    parser.add_argument('--output', type=Path, help='parent for a fresh evidence directory (default: system temp)')
+    parser.add_argument('--repository', type=Path, required=True, help='populated third-party Maven cache (read only)')
+    parser.add_argument('--stage', type=Path, help='verified immutable release directory instead of checkout outputs')
+    parser.add_argument('--invocation', type=uuid.UUID, help='fresh qualification runner ID')
+    parser.add_argument('--output', type=Path, help='new evidence directory with --stage, otherwise parent directory')
     args = parser.parse_args()
     source = args.repository.resolve()
     require(source.is_dir(), f'Not a Maven repository: {source}')
@@ -398,18 +506,38 @@ def main():
     for directory in (temp, parent):
         for protected in (ROOT, source):
             require(directory != protected and protected not in directory.parents, f'Use a directory outside {protected}')
-    parent.mkdir(parents=True, exist_ok=True)
-    output = Path(tempfile.mkdtemp(prefix='conformance-', dir=parent))
-    print(f'Evidence: {output}', flush=True)
     reactor = ET.parse(ROOT / 'pom.xml').getroot()
     version = reactor.findtext(POM + 'version')
+    if args.stage:
+        import release
+        record = release.verify(ROOT, args.stage.resolve())
+        require(args.output and not parent.is_relative_to(args.stage.resolve()), 'Use a new external --output')
+        output = parent
+        output.mkdir(mode=0o700, parents=True)
+    else:
+        require(not args.invocation, '--invocation requires --stage')
+        parent.mkdir(parents=True, exist_ok=True)
+        output = Path(tempfile.mkdtemp(prefix='conformance-', dir=parent))
+    print(f'Evidence: {output}', flush=True)
     with tempfile.TemporaryDirectory(prefix='ledgerling-', dir=temp) as scratch:
         work = Path(scratch)
         consumer(work / 'ledgerling', reactor, version)
-        repository = work / 'repository'
+        repository = work / 'local-repository'
         seed(source, repository)
-        identities = stage(repository, version, output)
-        regression(work, output, version, identities)
+        identities = stage(repository, version, output, args.stage)
+        library = work / 'test-library'
+        (repository / GROUP_PATH / CONTRACT).rename(library)
+        results = regression(work, output, version, identities, reactor, library)
+        if args.stage:
+            require(release.verify(ROOT, args.stage.resolve()) == record, 'Stage changed during qualification')
+            for line in (output / 'SHA256SUMS').read_text().splitlines():
+                digest, path = line.split()
+                require(digest == record['files'][Path(path).name] == release.digest((repository / path).read_bytes()),
+                        'Consumer resolved bytes other than the verified staged artefacts')
+            payload = dict(schema=1, source=record['sha'], tree=record['tree'], invocation=str(args.invocation or uuid.uuid4()),
+                           receipt=release.digest((args.stage / 'release.json').read_bytes()), rules='SK001-SK009/' + version,
+                           cases=results)
+            (output / 'results.json').write_text(json.dumps(payload, sort_keys=True, indent=2) + '\n')
     print('Ledgerling conformance regression passed.')
 
 

@@ -1,5 +1,7 @@
 # Kernel releases
 
+**0.4.0 is blocked.** Neither a passing build nor [ADR 0006](adr/0006-test-only-acceptance-library.md) authorises publication. Both the read-only main version check and promotion refuse 0.4.0 (including prereleases/build metadata). Removing this hold requires a subsequent reviewed change recording independent #108 acceptance of all remediation and explicit Design Authority authorisation. There is no workflow input or environment override. This does not unblock KIT #331 or change downstream CI.
+
 ## Publication contract
 
 GitHub Packages is the authoritative Maven registry:
@@ -40,13 +42,28 @@ Build once before merge, test that output, then promote it unchanged. `.github/w
 2. Run **one `clean install`** on Java 25.0.4. Maven includes `verify` before installation: native tests, public contracts, both Applications and the isolated generated-binding consumer execute before the build succeeds. Installation copies those exact artifacts into the job's Maven repository; it is not a second build.
 3. Check distributable files, JAR checksums, flattened POMs, Java 21 generator and Java 25 contract bytecode, and the absence of test libraries in packaged Applications. Then compare the tested runtime against the last completed GitHub Release. Missing/authentication/server failures retain their existing fail-closed behavior; an abandoned partial version is not the baseline.
 4. Build the CRM/Ledgerling acceptance-fixture images in the **same job**, using `spring-boot:build-image-no-fork` and the existing executable JARs. Hash the JARs before/after and fail if either changes. These images are packaging checks, not deployed Kernel products. No second reactor install, compilation or package lifecycle runs.
-5. Stage exactly twelve Maven files plus `release.json` (schema 1, original build commit/tree, hashes and native provenance), `kernel-adoption.properties` and `SHA256SUMS`. The checksums cover the twelve originals and both manifests. Staging and verification check embedded coordinates, bytecode, both plugin goals, the listener, same-version dependencies and isolation of the runtime and plugin from the contracts, JUnit and AssertJ. Upload it as `kernel-release-<build-sha>-<run-attempt>`. All checks must succeed before the run becomes eligible for promotion.
-6. On main, `scripts/promote.py` requires the matching merged same-repository PR and a successful `build.yml` PR run completed before merge. It selects only that successful run attempt's unexpired artifact. Missing, failed, foreign, forked, late, expired or ambiguous candidates stop publication; main does not fall back to rebuilding.
-7. Download outside the checkout, fetch the exact tested commit, and require its Git tree to equal merged main's tree. Only then check out that tested commit and run the existing strict receipt/payload/native verification. A merge commit may have a different SHA, but no source-file difference is allowed. The original receipt and bytes are not rewritten. **The release tag and signed source/adoption identity point to the actual tested build commit**, not a newly built main commit.
+5. Stage exactly twelve Maven files plus `release.json` (schema 1, original build commit/tree, hashes and native provenance), `kernel-adoption.properties` and `SHA256SUMS`. The checksums cover the twelve originals and both manifests. Staging and verification check embedded coordinates, bytecode, both plugin goals, the listener, same-version dependencies and isolation of the runtime and plugin from the contracts, JUnit and AssertJ. Run [external qualification](#external-qualification) **before** retaining the original `kernel-release-<build-sha>-<run-attempt>` bundle. Never add evidence to these fifteen files.
+6. On main, `scripts/release.py check-version "$BASE_SHA" --for-publication` runs before the write-enabled job. `scripts/promote.py` requires the matching merged same-repository PR and a successful `build.yml` PR run completed before merge. Select only that successful attempt's unexpired release and qualification artifacts. Missing, failed, foreign, forked, late, expired or ambiguous candidates stop publication; main does not fall back to rebuilding.
+7. Download outside the checkout, fetch the exact tested commit, and require its Git tree to equal merged main's tree. Only then check out that tested commit and run the existing strict receipt/payload/native verification. A merge commit may have a different SHA, but no source-file difference is allowed. Revalidate the separate qualification against that checkout, bundle and PR run before passing any outputs to the publisher. On refusal restore the main checkout. The original receipt and bytes are not rewritten. **The release tag and signed source/adoption identity point to the actual tested build commit**, not a newly built main commit.
 8. Probe immutable registry state, reserve that tag without moving an existing tag, import the dedicated signer, and sign/deploy the tested files for each verified coordinate using Maven GPG `sign-and-deploy-file`. The contract keeps `maven.deploy.skip=true`; no producer lifecycle runs in publication.
 9. Download all twelve originals and twelve signatures, compare the original hashes and verify every signature independently of Maven. Start with an empty Maven repository outside the checkout. The packaged adoption consumer must generate bindings and exercise prepared native startup without resolving the contract. The isolated [conformance consumer](conformance.md) then resolves the test library, checks all three JARs and POMs against the verified receipt, and exercises both goals using receipt-derived pins. The passing workflow and added direct write must keep the same tests green; the bypass must fail Maven with SK002 only when enabled. Check the packaged runtime hash and exclude test/build libraries. No producer is rebuilt or substituted. Publish the GitHub Release and signed receipts only after this proof. Remove the ephemeral private keyring even on failure.
 
 The native route requires Linux x86_64/glibc >=2.36; the publication job uses Ubuntu 24.04. A passing Linux consumer does not certify other operating systems or hard native preemption. Producer test reports and the exact tested build payload have short, one-day Actions retention. Published receipts and Maven artifacts persist independently. Do not delete failed workflow runs or failed local measurement evidence.
+
+## External qualification
+
+This is a non-publishing **Kernel release** requirement for the three-coordinate format, not a mandatory Application check. In `build.yml`, after the one install and stage, `scripts/qualification.py` verifies the bundle, chooses a fresh UUID and invokes:
+
+```sh
+python3 scripts/test-conformance.py --repository "$HOME/.m2/repository" \
+  --stage "$RUNNER_TEMP/kernel-release" --output "$fresh_path" --invocation "$uuid"
+```
+
+The harness uses the populated repository only to seed third-party dependencies for an offline external consumer. No reactor output, cached Kernel installation, or downloaded candidate-selected pin replaces the verified stage. The reviewed matrix in `scripts/conformance_cases.py` defines the required cases, exits, passing test counts and diagnostic fragments. These include ordinary adoption without the test library, incremental disablement, enabled positives, separate Project and history bypasses with omitted/false controls, CRM's expected SK002/SK003, and the [rule regressions](conformance.md). A negative must fail as expected; an unrelated non-zero Maven exit is not evidence.
+
+Only after a successful harness exit and a second identical stage verification does the wrapper reconcile `results.json`, case exit codes, passing case lists and current `result.properties` files. It checks unique runs, module, rule version, status, observed producer hashes, expected diagnostics and absence of stale verdicts. Pre-verifier rejections require the expected failed-proof detail instead of a fabricated verdict. `qualification.json` binds the SHA-256 of `SHA256SUMS`, tested commit and tree, invocation, repository, PR head, run ID/attempt and evidence hashes. The separate `kernel-qualification-<build-sha>-<run-attempt>-<receipt-sha256>` artifact contains these two JSON files and only per-case `exit-code`, `cases.txt`, `result.properties` and safe `fixture.patch` where applicable. No external Maven logs or raw test XML. Both artifacts expire after one day.
+
+The trust boundary is the reviewed same-tree workflow, harness and matrix, the GitHub run/attempt and immutable artifact metadata, not a self-signed claim, a count or a green CI badge. Main recomputes the expected qualification from the evidence and verified payload; it never reruns the producer or consumer to fill gaps. The later registry consumer is a separate confirmation. Local runs have no PR build identity and cannot be promoted.
 
 ## Signing and recovery
 
@@ -60,7 +77,7 @@ The encrypted private key and passphrase are separate repository Actions secrets
 
 Published coordinates are immutable. The preflight refuses different bytes or a partially populated version. If one module or sidecar was published before a failure, retain the failed run and source tag, retire that version, and make a reviewed patch-version release; never delete/redeploy it to repair bytes.
 
-A failed publisher may be rerun **only using the original tested pre-merge Actions artifact** when the registry is still empty or already contains all matching originals/signatures. Rerun the failed publisher job, not the successful build: a rebuilt archive is not assumed byte-identical. Existing matching tags may be reused, never moved. Authentication/server errors are not treated as absence. If GitHub Release asset upload fails after registry verification, inspect the existing release and recover missing metadata assets without clobbering existing files; a published release must not be silently rewritten. Do not interpret a failed publisher as a complete release.
+If qualification fails before merge, correct the issue and rerun the PR build with fresh directories. Never reuse an old result. If either artifact is missing or expired on main, stop and return to review; do not manufacture a replacement receipt or promote a post-merge rebuild. A failed publisher may be rerun on a fresh runner **only using both original pre-merge Actions artifacts** when the registry is still empty or already contains all matching originals/signatures. Rerun the failed publisher job, not the successful build: a rebuilt archive is not assumed byte-identical. Existing matching tags may be reused, never moved. Authentication/server errors are not treated as absence. If GitHub Release asset upload fails after registry verification, inspect the existing release and recover missing metadata assets without clobbering existing files; a published release must not be silently rewritten. Do not interpret a failed publisher as a complete release.
 
 ## Deprecation and withdrawal
 
@@ -121,12 +138,16 @@ Omit the flag or set it to `false` to stop checking. For rollback, remove the `c
 ## Useful local verification
 
 ```sh
-PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts/tests
-./mvnw --batch-mode --no-transfer-progress clean verify
-python3 scripts/release.py check-version <exact-base-sha>
-# On a clean checkout, after the build:
-python3 scripts/release.py stage /new/private/external/release-directory
-python3 scripts/release.py verify /new/private/external/release-directory
+# Disposable clean checkout, Java 25, exact PR base SHA in BASE_SHA.
+export PYTHONDONTWRITEBYTECODE=1
+python3 -m unittest discover -s scripts/tests
+python3 scripts/release.py check-version "$BASE_SHA"
+./mvnw --batch-mode --no-transfer-progress clean install
+work=$(mktemp -d)
+python3 scripts/release.py stage "$work/kernel-release"
+python3 scripts/qualification.py --repository "$HOME/.m2/repository" \
+  --stage "$work/kernel-release" --output "$work/kernel-qualification"
+python3 scripts/release.py verify "$work/kernel-release"
 ```
 
 For the separate [offline consumer regression](conformance.md#run-the-controls), use `python3 scripts/test-conformance.py --repository "$HOME/.m2/repository" --output /tmp/kernel-evidence` after the build with the third-party cache populated. Its unsigned local inputs are engineering evidence only, not proof of a published release.

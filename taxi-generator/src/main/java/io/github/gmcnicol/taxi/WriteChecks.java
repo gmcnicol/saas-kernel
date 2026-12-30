@@ -27,13 +27,23 @@ final class WriteChecks {
     }
 
     /** External review file, never discovered in Application resources. One line per exact reviewed effect:
-     * v1|LEASE or OUTBOX_REFERENCE|binary.Class.method(JVM descriptor)|relation|class SHA-256.
+     * v2|LEASE or OUTBOX_REFERENCE|binary.Class.method(JVM descriptor)|relation|class SHA-256|owner|expiry (UTC).
      * A changed class, additional call site, different target or different registration needs fresh review. */
     void verify(Path classes, Path review) throws IOException {
         Set<String> declarations = new HashSet<>();
         if (review != null) {
             for (String line : Files.readAllLines(review)) {
-                if (!declarations.add(line)) inventory.violations.add("SK006: remove duplicate technical operation review");
+                String[] fields = line.split("\\|", -1);
+                try {
+                    if (fields.length != 7 || !fields[0].equals("v2") || fields[5].isBlank()
+                            || !java.time.Instant.parse(fields[6]).isAfter(java.time.Instant.now())) {
+                        inventory.violations.add("SK006: require a named owner and unexpired v2 technical operation review");
+                    } else if (!declarations.add(String.join("|", Arrays.copyOf(fields, 5)))) {
+                        inventory.violations.add("SK006: remove duplicate technical operation review");
+                    }
+                } catch (java.time.format.DateTimeParseException invalid) {
+                    inventory.violations.add("SK006: supply an ISO-8601 expiry for the technical operation review");
+                }
             }
         }
         for (Effect effect : persistence.effects.values()) {
@@ -55,9 +65,10 @@ final class WriteChecks {
                 boolean worker = inventory.jobs.contains(method) && !inventory.routes.contains(method)
                         && inventory.callers(method).isEmpty();
                 boolean projector = !roles.isEmpty() && roles.stream().allMatch(r -> r.kind().equals("PROJECTOR"));
-                if ((purpose.equals("LEASE") ? worker : projector) && !projection.contains(effect.table())
+                if (!inventory.dependencies.containsKey(method.owner())
+                        && (purpose.equals("LEASE") ? worker : projector) && !projection.contains(effect.table())
                         && pending.values().stream().noneMatch(set -> set.contains(effect.table()))) {
-                    String key = "v1|" + purpose + "|" + method.display() + method.desc() + "|" + effect.table() + "|"
+                    String key = "v2|" + purpose + "|" + method.display() + method.desc() + "|" + effect.table() + "|"
                             + PackageCheck.sha256(classes.resolve(method.owner() + ".class"));
                     if (declarations.remove(key)) continue;
                 }
@@ -73,7 +84,7 @@ final class WriteChecks {
             }
         }
         if (!declarations.isEmpty()) inventory.violations.add("SK006: stale or unsupported technical operation review; "
-                + "match each v1 declaration to one worker lease or bound reference-only outbox insert");
+                + "match each v2 declaration to one worker lease or bound reference-only outbox insert");
     }
 
     private Set<Role> roles(Effect effect) {

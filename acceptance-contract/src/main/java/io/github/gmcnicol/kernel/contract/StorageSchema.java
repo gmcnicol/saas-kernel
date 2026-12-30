@@ -1,6 +1,5 @@
 package io.github.gmcnicol.kernel.contract;
 
-import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.fail;
 
 import java.util.List;
@@ -23,7 +22,7 @@ final class StorageSchema {
                         JOIN ns ON ns.oid = relnamespace WHERE relkind NOT IN ('i','I'))
                 SELECT 'schema ' || nspname, concat_ws(':', nspowner::regrole, nspacl) FROM ns
                 UNION ALL SELECT 'relation ' || path,
-                    concat_ws(':', relkind, relowner::regrole, relrowsecurity, relforcerowsecurity, relpersistence)
+                    concat_ws(':', relkind, relowner::regrole, relrowsecurity, relforcerowsecurity, relpersistence, reloptions, relispartition)
                     FROM rel
                 UNION ALL SELECT 'grant ' || path || ' to ' || grantee::regrole || ' ' || privilege_type,
                     concat_ws(':', grantor::regrole, is_grantable) FROM rel, aclexplode(relacl)
@@ -38,11 +37,20 @@ final class StorageSchema {
                     JOIN pg_attribute ON attrelid = rel.oid WHERE attacl IS NOT NULL
                 UNION ALL SELECT 'policy ' || schemaname || '.' || tablename || '.' || policyname,
                     concat_ws(':', permissive, roles, cmd, qual, with_check) FROM pg_policies
-                UNION ALL SELECT 'foreign key ' || path || ' ' || conname, pg_get_constraintdef(c.oid)
-                    FROM rel JOIN pg_constraint c ON conrelid = rel.oid WHERE contype = 'f'
-                UNION ALL SELECT 'trigger ' || path || '.' || tgname, pg_get_triggerdef(t.oid)
+                UNION ALL SELECT 'constraint ' || path || ' ' || conname, pg_get_constraintdef(c.oid)
+                    FROM rel JOIN pg_constraint c ON conrelid = rel.oid
+                UNION ALL SELECT 'index ' || path || ' ' || c.relname,
+                    concat_ws(':', pg_get_indexdef(indexrelid), indisvalid, indisready, c.reloptions)
+                    FROM rel JOIN pg_index ON indrelid = rel.oid JOIN pg_class c ON c.oid = indexrelid
+                UNION ALL SELECT 'trigger ' || path || '.' || tgname, concat_ws(':', tgenabled, pg_get_triggerdef(t.oid))
                     FROM rel JOIN pg_trigger t ON tgrelid = rel.oid WHERE NOT tgisinternal
-                UNION ALL SELECT 'event trigger ' || evtname, evtfoid::regproc::text FROM pg_event_trigger
+                UNION ALL SELECT 'event trigger ' || evtname, concat_ws(':', evtenabled, evtevent, evttags, evtfoid::regproc)
+                    FROM pg_event_trigger
+                UNION ALL SELECT 'extension ' || extname, extversion FROM pg_extension
+                UNION ALL SELECT 'foreign server ' || srvname, srvowner::regrole::text FROM pg_foreign_server
+                UNION ALL SELECT 'publication ' || pubname, pubowner::regrole::text FROM pg_publication
+                UNION ALL SELECT 'subscription ' || subname, subowner::regrole::text FROM pg_subscription
+                UNION ALL SELECT 'large object ' || oid, lomowner::regrole::text FROM pg_largeobject_metadata
                 UNION ALL SELECT 'rule ' || path || '.' || rulename, pg_get_ruledef(r.oid)
                     FROM rel JOIN pg_rewrite r ON ev_class = rel.oid
                 UNION ALL SELECT 'routine ' || p.oid::regprocedure,
@@ -76,19 +84,25 @@ final class StorageSchema {
             }
         });
         String keys = "(tenant_id, " + scope.subject() + ")";
-        facts.put("foreign key public." + scope.history() + " " + scope.history() + "_tenant_id_" + scope.subject() + "_fkey",
+        facts.put("constraint public." + scope.history() + " " + scope.history() + "_tenant_id_" + scope.subject() + "_fkey",
                 "FOREIGN KEY " + keys + " REFERENCES " + scope.projection() + keys + " ON DELETE CASCADE");
-        // Application column shape comes from the immutable reviewed migrations, not a field catalogue.
-        // Compare it in full on upgrades. Unknown relations and column grants still fail independently.
-        var actual = observe(clean);
-        actual.keySet().removeIf(key -> key.startsWith("column public."));
-        verify(facts, actual);
+        // Replay only after byte verification. Derive column, index and local constraint shape
+        // independently of the running Application; grants, policies and cascade still require explicit roles.
+        StorageUpgrade.application(kernelOnly, "latest");
+        observe(kernelOnly).forEach((key, definition) -> {
+            if (key.startsWith("column public.") || key.startsWith("index public.")
+                    || key.startsWith("constraint public.") && !definition.startsWith("FOREIGN KEY"))
+                facts.put(key, definition);
+        });
+        verify(facts, observe(kernelOnly));
+        StorageUpgrade.kernel(kernelOnly, "latest");
+        verify(observe(kernelOnly), observe(clean));
     }
 
     private static void table(Map<String, String> facts, String owner, String name, boolean scoped,
                               String runtime, String worker) {
         String path = "public." + name;
-        facts.put("relation " + path, "r:" + owner + (scoped ? ":t:t:p" : ":f:f:p"));
+        facts.put("relation " + path, "r:" + owner + (scoped ? ":t:t:p:f" : ":f:f:p:f"));
         if (scoped) {
             String tenant = "(tenant_id = current_setting('kernel.tenant_id'::text, true))";
             facts.put("policy " + path + ".tenant_isolation", "PERMISSIVE:{public}:ALL:" + tenant + ":" + tenant);
@@ -105,29 +119,12 @@ final class StorageSchema {
                 fail("SK007 unsupported storage effect at " + location + "; remove or review its ownership and lifecycle");
         });
         expected.keySet().stream().filter(key -> !actual.containsKey(key)).findFirst()
-                .ifPresent(key -> fail("SK007 missing reviewed storage at " + key));
-    }
-
-    static List<String> predecessors(JdbcTemplate clean, List<Integer> reviewed) {
-        var versions = clean.queryForList("""
-                SELECT version FROM public.flyway_application_schema_history
-                WHERE success ORDER BY installed_rank
-                """, String.class);
-        if (versions.size() < 2) fail("SK007 require a supported Application predecessor before the ownership cutover");
-        for (int i = 0; i < versions.size(); i++) {
-            String version = versions.get(i);
-            if (!Integer.toString(i + 1).equals(version) || i >= reviewed.size())
-                fail("SK007 unreviewed migration at V" + version + "; add predecessor proof");
-            // Lock the reviewed immutable inputs too: e.g. a new payload column on an existing owner.
-            assertEquals(reviewed.get(i), clean.queryForObject("""
-                    SELECT checksum FROM public.flyway_application_schema_history WHERE version = ?
-                    """, Integer.class, version), "SK007 changed Application migration V" + version);
-        }
-        assertEquals(reviewed.size(), versions.size(), "SK007 missing Application migration");
-        return versions.subList(0, versions.size() - 1);
+                .ifPresent(key -> fail("SK007 missing reviewed storage at " + key + "; restore its reviewed definition"));
     }
 
     static void requireUpgrades(List<String> required, Set<String> completed) {
+        for (String version : completed) if (!required.contains(version))
+            fail("SK007 unsupported predecessor Application V" + version + "; use only the reviewed predecessor list");
         for (String version : required) if (!completed.contains(version))
             fail("SK007 missing upgrade from Application V" + version + "; migrate and verify this predecessor");
     }

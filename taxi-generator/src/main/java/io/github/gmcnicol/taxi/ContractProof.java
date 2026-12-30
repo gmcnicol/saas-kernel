@@ -12,7 +12,9 @@ import java.time.Instant;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.Map;
+import java.util.Properties;
 import java.util.Set;
 import javax.xml.parsers.DocumentBuilderFactory;
 import javax.xml.parsers.ParserConfigurationException;
@@ -25,7 +27,7 @@ final class ContractProof {
     /** Report-only compatibility seam for the original fixture. Never used for an enabled build. */
     static void verify(Path library, Path tests, Path build, Instant start, Set<String> required)
             throws IOException, MojoFailureException {
-        reports(ContractCases.expected(library, tests, build, required, ""), build, start, null);
+        reports(ContractCases.expected(library, tests, build, required, "", Map.of()), build, start, null);
     }
 
     static int verify(Path library, Path tests, Path build, Instant start, Set<String> required, String runId)
@@ -35,11 +37,19 @@ final class ContractProof {
 
     static java.util.List<String> verifiedCases(Path library, Path tests, Path build, Instant start, Set<String> required, String runId,
             String mappings) throws IOException, MojoFailureException {
+        return verifiedCases(library, tests, build, start, required, runId, mappings, null, null, new Properties());
+    }
+
+    static List<String> verifiedCases(Path library, Path tests, Path build, Instant start, Set<String> required, String runId,
+            String mappings, ApplicationChecks application, Properties index, Properties report)
+            throws IOException, MojoFailureException {
         if (runId == null || !runId.matches("[a-zA-Z0-9_-]+")) {
             throw new MojoFailureException("SK009: generate a fresh conformance run ID before testing");
         }
         try {
-            var expected = ContractCases.expected(library, tests, build, required, mappings);
+            var operations = application == null ? Map.<String, List<OperationProof.Required>>of()
+                    : OperationProof.required(application, index, report);
+            var expected = ContractCases.expected(library, tests, build, required, mappings, operations);
             var events = reports(expected, build, start, runId);
             Path directory = build.resolve("kernel-conformance/proof").resolve(runId);
             if (!Files.isDirectory(directory, LinkOption.NOFOLLOW_LINKS)) {
@@ -53,14 +63,19 @@ final class ContractProof {
             // Same framing as ContractListener. The test JVM cannot choose which outcomes are expected.
             String inputs = "SK009-v1\n" + runId + "\n" + build.toRealPath() + "\n" + fingerprint(build.resolve("classes"))
                     + "\n" + fingerprint(tests) + "\n" + fingerprint(library) + "\n";
+            if (report.containsKey("test-classpath")) inputs += report.getProperty("test-classpath") + "\n";
             for (String test : expected.keySet()) {
                 Path file = directory.resolve(test + ".sha256");
                 String digest = HexFormat.of().formatHex(sha256().digest((inputs + events.get(test)).getBytes(UTF_8)));
                 if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS) || Files.size(file) != digest.length()
                         || Files.getLastModifiedTime(file).toInstant().isBefore(start) || !digest.equals(Files.readString(file))) {
-                    throw new MojoFailureException("SK009: stale or mismatched JUnit evidence; check live registrations and rerun " + test);
+                    String sites = operations.values().stream().flatMap(List::stream).map(OperationProof.Required::site)
+                            .collect(java.util.stream.Collectors.joining("; "));
+                    throw new MojoFailureException("SK009: stale or mismatched JUnit evidence; check live registrations and rerun "
+                            + test + (sites.isEmpty() ? "" : " for " + sites));
                 }
             }
+            operations.values().forEach(items -> items.forEach(item -> report.setProperty(item.key() + "outcome", "passed")));
             return expected.entrySet().stream().flatMap(suite -> suite.getValue().keySet().stream()
                     .map(name -> suite.getKey() + "#" + name)).toList();
         } catch (IOException | RuntimeException e) {

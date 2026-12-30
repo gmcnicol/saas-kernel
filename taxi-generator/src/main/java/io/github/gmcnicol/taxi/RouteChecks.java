@@ -19,21 +19,33 @@ final class RouteChecks {
     private static final Set<String> BOUNDARIES = Set.of(APP + "Kernel", APP + "AuthorisedReads", APP + "AuthorisedDisclosures");
 
     static Set<String> required(OperationInventory inventory) throws MojoFailureException {
-        var pending = new ArrayDeque<Method>();
-        for (var call : inventory.calls.values()) {
-            if (BOUNDARIES.stream().anyMatch(api -> inventory.is(call.target().owner(), api))) pending.add(call.caller());
-        }
-        var seen = new HashSet<Method>();
         var routes = new TreeSet<String>();
+        for (var call : inventory.calls.values()) {
+            if (protectedCall(inventory, call)) {
+                for (var method : entries(inventory, call)) {
+                    if (inventory.routes.contains(method)) routes.add("HTTP:" + route(inventory, method));
+                }
+            }
+        }
+        return routes;
+    }
+
+    static boolean protectedCall(OperationInventory inventory, OperationInventory.Call call) {
+        return BOUNDARIES.stream().anyMatch(api -> inventory.is(call.target().owner(), api));
+    }
+
+    static Set<Method> entries(OperationInventory inventory, OperationInventory.Call call) {
+        var pending = new ArrayDeque<Method>();
+        pending.add(call.caller());
+        var seen = new HashSet<Method>();
+        var entries = new HashSet<Method>();
         while (!pending.isEmpty()) {
             var method = pending.remove();
             if (!seen.add(method)) continue;
             for (var caller : inventory.callers(method)) pending.add(caller.caller());
-            if (inventory.jobs.contains(method)) throw unsupported(method);
-            if (!inventory.routes.contains(method)) continue;
-            if (!routes.add("HTTP:" + route(inventory, method))) throw unsupported(method);
+            if (inventory.entry(method) || inventory.callers(method).isEmpty()) entries.add(method);
         }
-        return routes;
+        return entries;
     }
 
     /** Compare the live Spring MVC registry, including aliases, with the compiled handler identities. */
@@ -50,7 +62,7 @@ final class RouteChecks {
         return handlers;
     }
 
-    private static String route(OperationInventory inventory, Method method) throws MojoFailureException {
+    static String route(OperationInventory inventory, Method method) throws MojoFailureException {
         String prefix = "";
         var annotations = inventory.classes.get(method.owner()).visibleAnnotations;
         if (annotations != null) {

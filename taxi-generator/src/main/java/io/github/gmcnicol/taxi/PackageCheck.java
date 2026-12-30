@@ -1,5 +1,7 @@
 package io.github.gmcnicol.taxi;
 
+import static java.nio.charset.StandardCharsets.UTF_8;
+
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -8,10 +10,17 @@ import java.nio.file.Path;
 import java.security.DigestOutputStream;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.HexFormat;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.Properties;
+import java.util.jar.JarFile;
+import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
+import java.util.zip.ZipInputStream;
 import org.apache.maven.plugin.MojoFailureException;
 
 /** Compare the final Application, in both directions, with the files used by the test JVM. */
@@ -19,10 +28,10 @@ final class PackageCheck {
     private static final String BOOT = "BOOT-INF/classes/";
     private static final String LIB = "BOOT-INF/lib/";
 
-    static void verify(Path jar, Path classes, Path runtime, Properties index, Properties report)
-            throws IOException, MojoFailureException {
+    static void verify(Path jar, Path classes, Map<String, String> libraries, Map<String, String> loader,
+                       Properties index, Properties report) throws IOException, MojoFailureException {
         report.setProperty("application", sha256(jar));
-        compare(jar, classes, runtime);
+        compare(jar, classes, libraries, loader);
         report.setProperty("semantic-index", sha256(classes.resolve(ConformanceMojo.INDEX)));
         for (String key : index.stringPropertyNames()) {
             if (!key.startsWith("source.")) continue;
@@ -40,51 +49,123 @@ final class PackageCheck {
         }
     }
 
-    static void compare(Path jar, Path classes, Path runtime) throws IOException, MojoFailureException {
+    static String bootVersion(Path jar) throws IOException, MojoFailureException {
+        try (var zip = new JarFile(jar.toFile(), false)) {
+            if (zip.getManifest() == null) throw mismatch("missing JAR manifest");
+            var attributes = zip.getManifest().getMainAttributes();
+            String main = attributes.getValue("Main-Class");
+            String version = attributes.getValue("Spring-Boot-Version");
+            if (attributes.getValue("Class-Path") != null || attributes.getValue("Launcher-Agent-Class") != null
+                    || attributes.getValue("Multi-Release") != null) throw mismatch("unsupported manifest classpath");
+            if (version == null && zip.stream().noneMatch(e -> e.getName().startsWith("BOOT-INF/"))) return null;
+            String start = attributes.getValue("Start-Class");
+            if (version == null || !"org.springframework.boot.loader.launch.JarLauncher".equals(main)
+                    || start == null || zip.getEntry(BOOT + start.replace('.', '/') + ".class") == null
+                    || !BOOT.equals(attributes.getValue("Spring-Boot-Classes"))
+                    || !LIB.equals(attributes.getValue("Spring-Boot-Lib"))
+                    || !"BOOT-INF/classpath.idx".equals(attributes.getValue("Spring-Boot-Classpath-Index"))) {
+                throw mismatch("unsupported Spring Boot launcher layout");
+            }
+            return version;
+        }
+    }
+
+    // Boot adds these bytes itself; neither the Application nor its test JVM supplies them.
+    static Map<String, String> bootFiles(Path tools, String version, Map<String, String> libraries)
+            throws IOException, MojoFailureException {
+        var loader = new HashMap<String, String>();
+        try (var zip = new ZipFile(tools.toFile())) {
+            var mode = zip.getEntry("META-INF/jarmode/spring-boot-jarmode-tools.jar");
+            var launcher = zip.getEntry("META-INF/loader/spring-boot-loader.jar");
+            if (mode == null || launcher == null) throw mismatch("missing Boot packaging tools");
+            String name = "spring-boot-jarmode-tools-" + version + ".jar";
+            try (var in = zip.getInputStream(mode)) {
+                if (libraries.putIfAbsent(name, sha256(in)) != null) throw mismatch("ambiguous library " + name);
+            }
+            try (var nested = new ZipInputStream(zip.getInputStream(launcher))) {
+                for (ZipEntry entry; (entry = nested.getNextEntry()) != null;) {
+                    String file = entry.getName();
+                    if (file.endsWith(".class") || file.equals("META-INF/services/java.nio.file.spi.FileSystemProvider")) {
+                        if (loader.put(file, sha256(nested)) != null) throw mismatch(file);
+                    }
+                }
+            }
+        }
+        if (!loader.containsKey("org/springframework/boot/loader/launch/JarLauncher.class")) throw mismatch("Boot loader");
+        return loader;
+    }
+
+    static void compare(Path jar, Path classes, Map<String, String> libraries, Map<String, String> loader)
+            throws IOException, MojoFailureException {
         var remaining = new HashSet<String>();
         try (var files = Files.walk(classes)) {
             files.filter(Files::isRegularFile).forEach(file ->
                     remaining.add(classes.relativize(file).toString().replace('\\', '/')));
         }
-        boolean foundRuntime = false;
+        boolean boot = !loader.isEmpty();
+        var expected = new LinkedHashMap<>(libraries);
+        var launch = new HashMap<>(loader);
+        var classpath = new ArrayList<String>();
+        String compressed = null;
         try (var zip = new ZipFile(jar.toFile())) {
-            boolean boot = zip.stream().anyMatch(entry -> entry.getName().startsWith(BOOT));
             var entries = zip.entries();
             var seen = new HashSet<String>();
             while (entries.hasMoreElements()) {
                 var entry = entries.nextElement();
                 if (entry.isDirectory()) continue;
                 String name = entry.getName();
-                if (!seen.add(name)) throw mismatch(name);
-                if (boot && name.startsWith(LIB)) {
+                if (!seen.add(name)) throw mismatch("duplicate " + name);
+                if (name.startsWith(LIB)) {
                     String library = name.substring(LIB.length());
-                    if (library.startsWith("junit-") || library.startsWith("assertj-")) throw mismatch(name);
-                    if (!library.startsWith("saas-kernel-")) continue;
-                    if (foundRuntime || !library.equals(runtime.getFileName().toString())) throw mismatch(name);
+                    String hash = expected.remove(library);
                     try (var in = zip.getInputStream(entry)) {
-                        if (!sha256(in).equals(sha256(runtime))) throw mismatch(name);
+                        check("library " + name, hash, sha256(in));
                     }
-                    foundRuntime = true;
+                    if (entry.getMethod() != ZipEntry.STORED) compressed = name;
+                    classpath.add(library);
                     continue;
                 }
-                if (boot && (name.startsWith("org/springframework/boot/loader/")
-                        || name.equals("BOOT-INF/classpath.idx") || name.equals("BOOT-INF/layers.idx")
-                        || name.equals("META-INF/BOOT.SF")
-                        || name.equals("META-INF/services/java.nio.file.spi.FileSystemProvider"))) continue;
-                if (name.equals("META-INF/MANIFEST.MF") || name.startsWith("META-INF/maven/")) continue;
+                if (launch.containsKey(name)) {
+                    try (var in = zip.getInputStream(entry)) { check(name, launch.remove(name), sha256(in)); }
+                    continue;
+                }
+                if (boot && (name.equals("BOOT-INF/classpath.idx") || name.equals("BOOT-INF/layers.idx")
+                        || name.equals("META-INF/BOOT.SF") && entry.getSize() == 0)) continue;
+                if (name.equals("META-INF/MANIFEST.MF") || name.matches("META-INF/maven/[^/]+/[^/]+/pom\\.(xml|properties)")) continue;
                 if (boot && !name.startsWith(BOOT) && !name.startsWith("META-INF/")) throw mismatch(name);
-                String file = name.startsWith(BOOT) ? name.substring(BOOT.length()) : name;
-                if (!remaining.remove(file)) throw mismatch(name);
-                try (var in = zip.getInputStream(entry)) {
-                    if (!sha256(in).equals(sha256(classes.resolve(file)))) throw mismatch(name);
+                String file = boot && name.startsWith(BOOT) ? name.substring(BOOT.length()) : name;
+                if (!remaining.remove(file)) throw mismatch("unexpected " + name);
+                try (var in = zip.getInputStream(entry)) { check(name, sha256(classes.resolve(file)), sha256(in)); }
+            }
+            if (!expected.isEmpty()) {
+                var missing = expected.firstEntry();
+                check("library " + LIB + missing.getKey(), missing.getValue(), null);
+            }
+            if (!launch.isEmpty()) throw mismatch("missing " + launch.keySet().iterator().next());
+            if (compressed != null) throw mismatch("compressed library " + compressed);
+            if (boot) {
+                var index = zip.getEntry("BOOT-INF/classpath.idx");
+                if (index == null || !classpath.equals(new ArrayList<>(libraries.keySet()))) {
+                    throw mismatch("missing or reordered library classpath");
+                }
+                var lines = new StringBuilder();
+                for (String library : classpath) lines.append("- \"").append(LIB).append(library).append("\"\n");
+                try (var in = zip.getInputStream(index)) {
+                    if (!lines.toString().equals(new String(in.readAllBytes(), UTF_8))) throw mismatch(index.getName());
                 }
             }
-            if (boot && !foundRuntime) throw mismatch("nested Kernel runtime");
         }
-        if (!remaining.isEmpty()) throw mismatch(remaining.iterator().next());
+        if (!remaining.isEmpty()) throw mismatch("missing " + remaining.iterator().next());
     }
 
-    private static MojoFailureException mismatch(String name) {
+    static void check(String name, String expected, String actual) throws MojoFailureException {
+        if (expected == null || !expected.equals(actual)) {
+            throw mismatch(name + " expected=" + (expected == null ? "absent" : expected)
+                    + " actual=" + (actual == null ? "missing" : actual));
+        }
+    }
+
+    static MojoFailureException mismatch(String name) {
         return new MojoFailureException("SK008: packaged input differs from tested output: " + name
                 + "; clean and rebuild the Application without replacing tested files");
     }
@@ -93,7 +174,7 @@ final class PackageCheck {
         try (var in = Files.newInputStream(path)) { return sha256(in); }
     }
 
-    private static String sha256(InputStream in) throws IOException {
+    static String sha256(InputStream in) throws IOException {
         try {
             var digest = MessageDigest.getInstance("SHA-256");
             in.transferTo(new DigestOutputStream(OutputStream.nullOutputStream(), digest));

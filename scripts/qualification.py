@@ -1,0 +1,150 @@
+#!/usr/bin/env python3
+"""Run the isolated consumer on a verified stage; never put evidence in the payload."""
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import uuid
+
+from conformance_cases import CASES, REQUIRED_DETAILS
+from release import (CONTRACT, GENERATOR, GROUP, MAX_METADATA, ROOT, RUNTIME, ReleaseError, digest,
+                     external_directory, properties, read_file, require, unique_object, verify)
+
+
+def fresh_run(value, seen):
+    require(isinstance(value, str) and str(uuid.UUID(value, version=4)) == value and value not in seen,
+            'Missing or reused qualification run')
+    seen.add(value)
+
+
+def check_report(name, case, data, record, seen):
+    fresh_run(case['run'], seen)
+    report = properties(data.replace(rb'\:', b':').replace(rb'\=', b'='))
+    version = record['version']
+    module = 'keep-in-touch-crm' if name == 'crm' else 'ledgerling'
+    expected = {'module': f'{GROUP}:{module}:jar:{version}', 'format-version': '1',
+                'rules': 'SK001-SK009/' + version, 'status': case['status'], 'run': case['run'], 'origin': 'pinned'}
+    for artifact in (GENERATOR, RUNTIME, CONTRACT):
+        expected[artifact] = record['files'][f'{artifact}-{version}.jar']
+    require(case['report'] == digest(data) and expected.items() <= report.items(), 'Wrong report identity: ' + name)
+    if case['status'] == 'pass':
+        operations = 6 if name == 'extra-proven' else 4
+        require(report['operation-proof.version'] == '1'
+                and {key for key in report if key.endswith('.outcome')} ==
+                {f'operation-proof.{i}.outcome' for i in range(operations)}
+                and all(report[f'operation-proof.{i}.outcome'] == 'passed' for i in range(operations))
+                and len({report[f'operation-proof.{i}.case'] for i in range(operations)}) == operations,
+                'Missing operation proof: ' + name)
+        count = int(report['verified-cases'])
+        require('diagnostic' not in report and 0 < count <= len(report)
+                and len({report[f'verified-case.{i}'] for i in range(count)}) == count, 'Incomplete proof: ' + name)
+    else:
+        diagnostic = report['diagnostic']
+        require(case['detail'] == diagnostic and case['rule'] + ':' in diagnostic, 'Wrong rejection: ' + name)
+
+
+def evidence(directory, stage, record, build, invocation=None):
+    """Reconcile the same evidence at creation and promotion, not a claimed green summary."""
+    files = {'results.json': read_file(directory / 'results.json', MAX_METADATA)}
+    results = json.loads(files['results.json'], object_pairs_hook=unique_object)
+    cases = results['cases']
+    expected = {'schema': 1, 'source': record['sha'], 'tree': record['tree'],
+                'invocation': invocation or results['invocation'], 'rules': 'SK001-SK009/' + record['version'],
+                'receipt': digest(read_file(stage / 'release.json', MAX_METADATA)), 'cases': cases}
+    require(type(results['schema']) is int and results == expected and isinstance(cases, dict) and cases.keys() == CASES.keys(),
+            'Wrong qualification inputs, invocation or case matrix')
+    require({p.name for p in directory.iterdir() if p.is_dir()} == set(CASES), 'Wrong qualification case directories')
+    seen = set()
+    fresh_run(results['invocation'], seen)
+    for name, (status, rule, tests) in CASES.items():
+        case = cases[name]
+        code = int(status in ('fail', 'rejected'))
+        require(set(case) == {'status', 'rule', 'tests', 'exit', 'detail', 'run', 'report'}
+                and type(case['tests']) is int and type(case['exit']) is int
+                and (case['status'], case['rule'], case['tests'], case['exit']) == (status, rule, tests, code)
+                and isinstance(case['detail'], str), 'Unexpected outcome: ' + name)
+        if code:
+            require(all(s in case['detail'] for s in (rule, *REQUIRED_DETAILS[name])), 'Missing diagnostic: ' + name)
+        else:
+            require(not case['detail'], 'Unexpected diagnostic: ' + name)
+        path = directory / name
+        # Do not retain Maven logs, POMs, raw test reports or arbitrary harness output.
+        allowed = {'exit-code', 'cases.txt', 'result.properties', 'fixture.patch'}
+        present = {p.name for p in path.iterdir()}
+        require(invocation or present <= allowed, 'Unexpected retained evidence')
+        data = {key: read_file(path / key, MAX_METADATA) for key in present & allowed}
+        passed = data.get('cases.txt', b'').splitlines()
+        require(data['exit-code'].strip() == str(code).encode() and len(passed) == len(set(passed)) == tests
+                and all(line.strip() for line in passed), 'Missing exit or passing tests: ' + name)
+        if status in ('pass', 'fail'):
+            check_report(name, case, data['result.properties'], record, seen)
+        elif status == 'rejected' and tests:
+            fresh_run(case['run'], seen)
+            require(len(case['report']) == 64 and bytes.fromhex(case['report']).hex() == case['report']
+                    and 'result.properties' not in data, 'Missing failure transcript: ' + name)
+        else:
+            require(case['run'] == case['report'] == '' and 'result.properties' not in data, 'Stale verdict: ' + name)
+        files.update({name + '/' + key: value for key, value in data.items()})
+    receipt = {'schema': 1, 'build': build, 'invocation': results['invocation'], 'rules': results['rules'],
+               'source': record['sha'], 'tree': record['tree'], 'version': record['version'],
+               'checksums': digest(read_file(stage / 'SHA256SUMS', MAX_METADATA)),
+               'files': {key: digest(value) for key, value in files.items()}}
+    files['qualification.json'] = (json.dumps(receipt, indent=2, sort_keys=True) + '\n').encode()
+    return files
+
+
+def verify_qualification(directory, stage, record, build, checksum):
+    require({p.name for p in directory.iterdir()} == set(CASES) | {'results.json', 'qualification.json'},
+            'Missing or unexpected qualification evidence')
+    receipt = read_file(directory / 'qualification.json', MAX_METADATA)
+    require(digest(receipt) == checksum and receipt == evidence(directory, stage, record, build)['qualification.json'],
+            'Qualification does not match the successful build, stage and external results')
+
+
+def qualify(repository, stage, output):
+    stage = external_directory(ROOT, stage)
+    output = external_directory(ROOT, output, new=True)
+    require(not output.is_relative_to(stage), 'Evidence must be outside the payload')
+    record = verify(ROOT, stage)
+    checksums = read_file(stage / 'SHA256SUMS', MAX_METADATA)
+    build = None
+    if os.environ.get('GITHUB_EVENT_NAME') == 'pull_request':
+        build = {'repository': os.environ['GITHUB_REPOSITORY'], 'head': os.environ['PR_HEAD_SHA'],
+                 'run': int(os.environ['GITHUB_RUN_ID']), 'attempt': int(os.environ['GITHUB_RUN_ATTEMPT'])}
+        require(record['sha'] == os.environ['GITHUB_SHA'], 'Wrong PR checkout')
+    invocation = str(uuid.uuid4())
+    with tempfile.TemporaryDirectory() as scratch:
+        results = Path(scratch) / 'results'
+        command = [sys.executable, 'scripts/test-conformance.py', '--repository', str(repository),
+                   '--stage', str(stage), '--output', str(results), '--invocation', invocation]
+        process = subprocess.run(command, cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+        require(process.returncode == 0, 'External consumer qualification failed')
+        require(verify(ROOT, stage) == record and read_file(stage / 'SHA256SUMS', MAX_METADATA) == checksums,
+                'Stage changed during qualification')
+        files = evidence(results, stage, record, build, invocation)
+    output.mkdir(mode=0o700)
+    for name, data in files.items():
+        path = output / name
+        path.parent.mkdir(exist_ok=True)
+        with path.open('xb') as stream:
+            stream.write(data)
+    checksum = digest(files['qualification.json'])
+    if os.environ.get('GITHUB_OUTPUT'):
+        with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as stream:
+            stream.write('checksum=' + checksum + '\n')
+    print(f'Validated {len(CASES)} external cases; qualification SHA-256: {checksum}')
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    for option in ('--repository', '--stage', '--output'):
+        parser.add_argument(option, type=Path, required=True)
+    try:
+        qualify(**vars(parser.parse_args()))
+    except ReleaseError as error:
+        sys.exit('Qualification refused: ' + str(error))
+    except (OSError, KeyError, ValueError, TypeError):
+        sys.exit('Qualification refused: missing or invalid evidence')

@@ -1,0 +1,132 @@
+"""Release qualification is separate from the reviewed payload and precedes publication."""
+import json
+import subprocess
+import tempfile
+import textwrap
+import unittest
+
+from test_promotion import PromotionFixture, ROOT, release
+
+
+class QualificationTests(PromotionFixture):
+    def refused(self):
+        result = self.promote()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.output.exists())
+        self.assertEqual(self.run_git('rev-parse', 'HEAD'), self.main_sha)
+        calls = (self.base / 'calls.jsonl').read_text().splitlines()
+        for call in map(json.loads, calls):
+            self.assertTrue(call[:2] == ['run', 'download'] or (call[0] == 'api' and len(call) == 2))
+        return result.stderr
+
+    def test_independent_acceptance_blocks_even_a_qualified_040(self):
+        self.candidate()
+        base = self.run_git('rev-parse', 'HEAD^1^1')
+        result = subprocess.run(['python3', 'scripts/release.py', 'check-version', base, '--for-publication'],
+                                cwd=self.root, env=self.environment, capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('#108', result.stderr)
+        self.assertFalse(self.output.exists())
+        self.qualify()
+        self.assertIn('#108', self.refused())
+        for version in ('0.4.0', '0.4.0+build', '0.4.0-rc.1'):
+            with self.assertRaisesRegex(release.ReleaseError, '#108'):
+                release.require_publication_authority(version)
+
+    def test_no_receipt_on_missing_failed_or_unrelated_consumer_proof(self):
+        self.candidate('0.4.1')
+        for scenario in ('nonzero', 'failure', 'skipped', 'generic', 'wrong-exit', 'count-only', 'stale',
+                         'partial-operation', 'wrong-module', 'wrong-jar', 'wrong-invocation', 'wrong-receipt', 'reused-run', 'changed-stage'):
+            with self.subTest(scenario=scenario):
+                self.qualify(scenario)
+
+    def test_only_original_exact_qualification_allows_retry_on_fresh_runner(self):
+        self.candidate('0.4.1')
+        self.qualify()
+        artifacts = self.metadata['artifacts']['artifacts']
+        original = artifacts.pop()
+        self.refused()
+        artifacts.append(original)
+        receipt = self.evidence / 'qualification.json'
+        data = receipt.read_bytes()
+        report = self.evidence / 'project/result.properties'
+        report_bytes = report.read_bytes()
+        for scenario in ('expired', 'duplicate', 'hash', 'source', 'stage', 'run', 'attempt', 'local', 'missing', 'report'):
+            with self.subTest(scenario=scenario):
+                self.destination = self.base / scenario
+                artifacts[1:] = [original.copy()]
+                receipt.write_bytes(data)
+                record = json.loads(data)
+                if scenario == 'expired':
+                    artifacts[1]['expired'] = True
+                elif scenario == 'duplicate':
+                    artifacts.append(original)
+                elif scenario == 'hash':
+                    receipt.write_bytes(data + b' ')
+                elif scenario == 'missing':
+                    receipt.unlink()
+                elif scenario == 'report':
+                    report.write_bytes(b'status=fail')
+                else:
+                    if scenario == 'source':
+                        record['source'] = self.main_sha
+                    elif scenario == 'stage':
+                        record['checksums'] = '0' * 64
+                    elif scenario == 'local':
+                        record['build'] = None
+                    else:
+                        record['build'][scenario] += 1
+                    receipt.write_text(json.dumps(record, sort_keys=True, indent=2) + '\n')
+                    artifacts[1]['name'] = original['name'][:-64] + release.digest(receipt.read_bytes())
+                self.refused()
+        # Restore the original pre-merge artifact, not a second qualification or rebuild.
+        self.destination = self.base / 'retry'
+        report.write_bytes(report_bytes)
+        result = self.promote()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(release.verify(self.root, self.destination), release.verify(self.root, self.directory))
+
+
+class QualificationWorkflowTests(unittest.TestCase):
+    def test_failure_stops_before_upload_tag_sign_deploy_and_release(self):
+        build = (ROOT / '.github/workflows/build.yml').read_text()
+        publish = (ROOT / '.github/workflows/release.yml').read_text()
+        for workflow, order in (
+            (build, ('clean install', 'scripts/release.py stage', 'scripts/qualification.py',
+                     'steps.qualification.outputs.checksum', 'name: kernel-release-')),
+            (publish, ('--for-publication', 'needs: version', 'scripts/promote.py', 'scripts/release.py verify ',
+                       'scripts/release.py probe', 'gh api --method POST', 'gpg --batch --import',
+                       'sign-and-deploy-file', 'verify-published', 'verify-published-consumer.py', 'gh release create')),
+        ):
+            offsets = [workflow.index(step) for step in order]
+            self.assertEqual(offsets, sorted(offsets))
+            self.assertNotIn('continue-on-error', workflow)
+            self.assertNotIn('always()', workflow[:offsets[-1]])
+        self.assertIn("if: steps.registry.outputs.state == 'empty'", publish)
+        self.assertNotIn('scripts/qualification.py', publish)
+
+    def test_existing_tag_never_moves_and_matching_completed_registry_never_redeploys(self):
+        workflow = (ROOT / '.github/workflows/release.yml').read_text()
+        body = workflow.split('id: registry', 1)[1].split('        run: |\n', 1)[1].split('\n      - name:', 1)[0]
+        # Execute only preflight, replacing the registry probe and all GitHub calls.
+        script = '''
+        python3() {
+          if [[ "$1" == -c ]]; then command python3 "$@"; else echo "{\\"state\\":\\"$STATE\\"}"; fi
+        }
+        gh() {
+          if [[ "$2" == --method ]]; then echo "$3" >&2; return; fi
+          if [[ "$TAG" == absent ]]; then echo 'HTTP 404' >&2; return 1; fi
+          echo "$TAG"
+        }
+        '''
+        with tempfile.TemporaryDirectory() as root:
+            for state, tag, ok, reserve in (('empty', 'absent', True, True), ('empty', 'same', True, False),
+                                            ('complete', 'same', True, False), ('empty', 'other', False, False),
+                                            ('complete', 'absent', False, False)):
+                with self.subTest(state=state, tag=tag):
+                    env = dict(STATE=state, TAG=tag, BUILD_SHA='same', VERSION='0.4.1', RUNNER_TEMP=root,
+                               GITHUB_OUTPUT=root + '/out', GITHUB_REPOSITORY='example/kernel')
+                    result = subprocess.run(['bash', '-euo', 'pipefail', '-c', script + textwrap.dedent(body)],
+                                            env=env, cwd=root, capture_output=True, text=True)
+                    self.assertEqual(result.returncode == 0, ok, result.stderr)
+                    self.assertEqual('POST' in result.stderr, reserve)

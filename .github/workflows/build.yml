@@ -17,7 +17,7 @@ env:
 jobs:
   test:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 120
     permissions:
       contents: read
       packages: read
@@ -132,6 +132,22 @@ jobs:
       - name: Stage exact tested release bytes
         if: steps.version.outputs.release == 'true'
         run: python3 scripts/release.py stage "$RUNNER_TEMP/kernel-release"
+      - name: Qualify isolated consumers against the staged release
+        id: qualification
+        if: steps.version.outputs.release == 'true'
+        env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          python3 scripts/qualification.py --repository "$HOME/.m2/repository" \
+            --stage "$RUNNER_TEMP/kernel-release" --output "$RUNNER_TEMP/kernel-qualification"
+      - name: Retain validated qualification and safe evidence
+        if: steps.version.outputs.release == 'true'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: kernel-qualification-${{ github.sha }}-${{ github.run_attempt }}-${{ steps.qualification.outputs.checksum }}
+          path: ${{ runner.temp }}/kernel-qualification
+          retention-days: 1
+          if-no-files-found: error
       - name: Retain exact tested release
         if: steps.version.outputs.release == 'true'
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6

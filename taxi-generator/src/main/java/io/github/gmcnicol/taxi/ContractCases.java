@@ -24,7 +24,8 @@ final class ContractCases {
 
     record Case(String method, String previous, String events) {}
 
-    static Map<String, Map<String, Case>> expected(Path library, Path tests, Path build, Set<String> required, String mappings)
+    static Map<String, Map<String, Case>> expected(Path library, Path tests, Path build, Set<String> required,
+            String mappings, Map<String, List<OperationProof.Required>> operations)
             throws IOException, MojoFailureException {
         if (!Files.isDirectory(tests)) throw new MojoFailureException("SK009: missing Application test classes");
         var classes = new HashMap<String, ClassNode>();
@@ -40,7 +41,7 @@ final class ContractCases {
         var expected = new TreeMap<String, Map<String, Case>>();
         try (var jar = Files.isDirectory(library) ? null : new ZipFile(library.toFile())) {
             for (var type : classes.values()) {
-                if ((type.access & Opcodes.ACC_ABSTRACT) != 0) continue;
+                if ((type.access & Opcodes.ACC_ABSTRACT) != 0 || helperSubclass(type, classes.get(type.superName))) continue;
                 String test = type.name.replace('/', '.');
                 var methods = new HashSet<String>();
                 var cases = new TreeMap<String, Case>();
@@ -54,7 +55,8 @@ final class ContractCases {
                     if (name.startsWith(PACKAGE) && name.endsWith("Contract")) {
                         parent = contract(library, jar, name);
                         missing.remove(name.substring(PACKAGE.length()));
-                        String observed = name.equals(PACKAGE + "HttpRouteContract") ? mappings : "";
+                        String observed = name.equals(PACKAGE + "HttpRouteContract")
+                                ? observations(type, missing, mappings, operations) : "";
                         for (var method : parent.methods) add(cases, test, parent.name.replace('/', '.'), method, observed);
                     } else if (parent != null) {
                         for (var method : parent.methods) {
@@ -69,27 +71,34 @@ final class ContractCases {
                         throw new MojoFailureException("SK009: remove override of " + test + "#" + item.method);
                     }
                 }
-                if (!cases.isEmpty() && !helperSubclass(type, classes.get(type.superName))) {
-                    if (seen.contains(PACKAGE + "HttpRouteContract")) {
-                        if (type.visibleAnnotations == null) throw new MojoFailureException("SK009: declare routes for " + test);
-                        for (var annotation : type.visibleAnnotations) {
-                            if (!annotation.desc.equals("L" + PACKAGE + "HttpRouteContract$Covers;")) continue;
-                            for (var route : (List<?>) annotation.values.get(1)) {
-                                if (!missing.remove("HTTP:" + route)) {
-                                    throw new MojoFailureException("SK009: duplicate or unobserved protected route in " + test);
-                                }
-                            }
-                        }
-                    }
-                    expected.put(test, cases);
-                }
+                if (!cases.isEmpty()) expected.put(test, cases);
             }
+        }
+        for (var entry : operations.entrySet()) {
+            if (missing.contains("HTTP:" + entry.getKey())) throw OperationProof.missing(entry.getValue().getFirst().site());
         }
         if (!missing.isEmpty() || expected.isEmpty()) {
             throw new MojoFailureException("SK009: implement the required Kernel test contracts: "
                     + (missing.isEmpty() ? "no contract cases found" : missing));
         }
         return expected;
+    }
+
+    private static String observations(ClassNode type, Set<String> missing, String mappings,
+            Map<String, List<OperationProof.Required>> operations) throws MojoFailureException {
+        var routes = new TreeSet<String>();
+        if (type.visibleAnnotations != null) for (var annotation : type.visibleAnnotations) {
+            if (!annotation.desc.equals("L" + PACKAGE + "HttpRouteContract$Covers;")) continue;
+            for (var route : (List<?>) annotation.values.get(1)) {
+                if (!missing.remove("HTTP:" + route)) {
+                    throw new MojoFailureException("SK009: duplicate or unobserved protected route in " + type.name);
+                }
+                routes.add((String) route);
+            }
+        }
+        if (operations.isEmpty()) return mappings;
+        return mappings + routes.stream().flatMap(route -> operations.get(route).stream())
+                .map(OperationProof.Required::evidence).toList();
     }
 
     // A non-suite helper (e.g. an opt-in benchmark) reusing an already concrete suite unchanged

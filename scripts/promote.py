@@ -8,7 +8,9 @@ import re
 import subprocess
 import sys
 
-from release import ROOT, ReleaseError, artifacts, checkout, external_directory, git, require, verify
+from qualification import verify_qualification
+from release import (CONTRACT, ROOT, ReleaseError, artifacts, checkout, external_directory, git,
+                     require, require_publication_authority, verify)
 
 
 def github(*args):
@@ -76,6 +78,19 @@ def promote(directory):
     git(ROOT, 'switch', '--detach', build_sha)
     try:
         record = verify(ROOT, directory)
+        if CONTRACT in artifacts(record['version']):
+            prefix = f"kernel-qualification-{build_sha}-{run['run_attempt']}-"
+            proofs = [item for item in bundles if item['name'].startswith(prefix)]
+            require(len(proofs) == 1 and proofs[0]['expired'] is False,
+                    'Require one unexpired qualification from the successful attempt')
+            name = proofs[0]['name']
+            checksum = name[len(prefix):]
+            require(re.fullmatch('[0-9a-f]{64}', checksum), 'Invalid qualification identity')
+            evidence = external_directory(ROOT, directory.with_name(directory.name + '-qualification'), new=True)
+            github('run', 'download', str(run['id']), '--repo', repository, '--name', name, '--dir', str(evidence))
+            build = {'repository': repository, 'head': head, 'run': run['id'], 'attempt': run['run_attempt']}
+            verify_qualification(evidence, directory, record, build, checksum)
+        require_publication_authority(record['version'])
     except BaseException:
         git(ROOT, 'switch', '--detach', source['sha'])
         raise
@@ -92,8 +107,10 @@ def main():
         raise SystemExit('Usage: promote.py NEW_EXTERNAL_RELEASE_DIRECTORY')
     try:
         print(json.dumps(promote(sys.argv[1]), sort_keys=True))
-    except (ReleaseError, ValueError, KeyError, TypeError, OSError) as error:
+    except ReleaseError as error:
         raise SystemExit('Promotion refused: ' + str(error)) from None
+    except (ValueError, KeyError, TypeError, OSError):
+        raise SystemExit('Promotion refused: missing or invalid input') from None
 
 
 if __name__ == '__main__':

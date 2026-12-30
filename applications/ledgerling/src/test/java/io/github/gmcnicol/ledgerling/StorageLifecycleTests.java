@@ -1,6 +1,7 @@
 package io.github.gmcnicol.ledgerling;
 
 import io.github.gmcnicol.kernel.application.*;
+import io.github.gmcnicol.kernel.contract.HttpRouteContract.Registration;
 import io.github.gmcnicol.kernel.contract.StorageLifecycleContract;
 import io.github.gmcnicol.kernel.contract.WorkflowTestDatabase;
 import io.github.gmcnicol.kernel.semanticpack.SemanticBindings;
@@ -17,6 +18,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.web.servlet.mvc.method.annotation.RequestMappingHandlerMapping;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.postgresql.PostgreSQLContainer;
@@ -28,6 +30,7 @@ class StorageLifecycleTests implements StorageLifecycleContract {
     @Container static final PostgreSQLContainer postgres = cluster();
     @Autowired Kernel kernel;
     @Autowired SemanticBindings bindings;
+    @Autowired RequestMappingHandlerMapping requestMappingHandlerMapping;
     @Autowired LedgerlingFilingQueries filings;
 
     private static PostgreSQLContainer cluster() {
@@ -43,6 +46,7 @@ class StorageLifecycleTests implements StorageLifecycleContract {
         return new JdbcTemplate(new DriverManagerDataSource(db.getJdbcUrl(), db.getUsername(), db.getPassword()));
     }
 
+    public Class<?> application() { return LedgerlingApplication.class; }
     public Kernel kernel() { return kernel; }
     public SemanticBindings bindings() { return bindings; }
     public JdbcTemplate database() { return admin(postgres); }
@@ -51,6 +55,16 @@ class StorageLifecycleTests implements StorageLifecycleContract {
             db.start();
             test.accept(admin(db));
         }
+    }
+
+    public List<Registration> storageRoutes() {
+        var routes = new java.util.ArrayList<Registration>();
+        requestMappingHandlerMapping.getHandlerMethods().forEach((mapping, handler) -> {
+            for (var verb : mapping.getMethodsCondition().getMethods())
+                for (String path : mapping.getPatternValues())
+                    routes.add(new Registration(verb.name(), path, handler.getMethod()));
+        });
+        return routes;
     }
 
     public Scope scope() {
@@ -74,7 +88,7 @@ class StorageLifecycleTests implements StorageLifecycleContract {
                 INSERT INTO ledger_filing_projection (tenant_id, filing_id, request_id, client_reference,
                     filing_due_at, records_outstanding, preparation_started)
                 VALUES (?, ?, ?, ?, '2020-08-15 09:00:00Z', ?, false)
-                """, tenant, subject, UUID.randomUUID().toString(), outstanding ? "client" : sample.marker(), outstanding);
+                """, tenant, subject, UUID.randomUUID().toString(), outstanding ? UUID.randomUUID().toString() : sample.marker(), outstanding);
     }
 
     public UUID offer(Sample sample, String tenant, String subject) {

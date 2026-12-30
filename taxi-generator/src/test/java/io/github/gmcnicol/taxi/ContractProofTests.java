@@ -10,6 +10,7 @@ import java.security.MessageDigest;
 import java.time.Instant;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import javax.tools.ToolProvider;
 import org.apache.maven.plugin.MojoFailureException;
@@ -114,6 +115,26 @@ class ContractProofTests {
         var failure = assertThrows(MojoFailureException.class,
                 () -> ContractProof.verifiedCases(library, tests, build, start, required, "current", mapping));
         assertTrue(failure.getMessage().contains("live registrations"));
+    }
+
+    @Test void unchangedFamilyCannotSatisfyAnotherOperationOrMode() throws Exception {
+        fixture("""
+                @io.github.gmcnicol.kernel.contract.HttpRouteContract.Covers("GET /records")
+                class RoutesTests implements io.github.gmcnicol.kernel.contract.HttpRouteContract {}
+                """);
+        var required = Set.of("BaseContract", "RouteContract", "HttpRouteContract", "HTTP:GET /records");
+        var cases = List.of(new OperationProof.Required("0.", "Records.view:10", "present|Action.one"),
+                new OperationProof.Required("1.", "Records.view:10", "present|Action.two"));
+        var expected = ContractCases.expected(library, tests, build, required, "registry", Map.of("GET /records", cases));
+        assertTrue(expected.get("RoutesTests").get("checkRoutes").events()
+                .contains("registry[present|Action.one, present|Action.two]"));
+
+        var more = new java.util.HashSet<>(required);
+        more.add("HTTP:POST /jobs");
+        var job = new OperationProof.Required("2.", "POST /jobs Jobs.enqueue:32", "accept-worker|Action.one");
+        var failure = assertThrows(MojoFailureException.class, () -> ContractCases.expected(library, tests, build,
+                more, "registry", Map.of("GET /records", cases, "POST /jobs", List.of(job))));
+        assertTrue(failure.getMessage().contains("SK009: missing operation proof for POST /jobs Jobs.enqueue:32"));
     }
 
     @Test void reconcilesEveryOrderedJupiterChildAndTheFactoryOutcome() throws Exception {

@@ -67,6 +67,10 @@ final class ApplicationChecks {
 
     Set<String> requiredContracts() { return Set.copyOf(contracts); }
 
+    OperationInventory inventory() { return inventory; }
+
+    Map<AbstractInsnNode, Role> operationBindings() { return Map.copyOf(bindings); }
+
     Map<String, String> httpRegistrations() throws MojoFailureException {
         return RouteChecks.registrations(inventory);
     }
@@ -84,7 +88,12 @@ final class ApplicationChecks {
     }
 
     void verify(Path classes, Path review, Properties report) throws IOException, MojoFailureException {
-        inventory = new OperationInventory(classes, generated);
+        verify(classes, review, report, Map.of());
+    }
+
+    void verify(Path classes, Path review, Properties report, Map<Path, String> dependencies)
+            throws IOException, MojoFailureException {
+        inventory = new OperationInventory(classes, generated, dependencies);
         bindings.clear();
         exclusive.clear();
         registered.clear();
@@ -120,6 +129,8 @@ final class ApplicationChecks {
             var call = effect.call();
             String key = "operation." + number++ + ".";
             report.setProperty(key + "site", call.site());
+            String dependency = inventory.dependencies.get(call.caller().owner());
+            if (dependency != null) report.setProperty(key + "dependency", dependency);
             report.setProperty(key + "path", call.caller().display() + inventory.path(call.caller()));
             report.setProperty(key + "effect", effect.write() ? "write" : "read");
             report.setProperty(key + "target", effect.table());
@@ -196,6 +207,11 @@ final class ApplicationChecks {
     private void checkDispatch(Persistence persistence) {
         var pending = new ArrayDeque<>(exclusive.keySet());
         pending.addAll(inventory.jobs);
+        pending.addAll(inventory.beans);
+        for (var call : inventory.calls.values()) {
+            if (inventory.dependencies.containsKey(call.caller().owner())
+                    || inventory.dependencies.containsKey(call.target().owner())) pending.add(call.caller());
+        }
         pending.addAll(inventory.routes);
         var seen = new HashSet<Method>();
         while (!pending.isEmpty()) {
@@ -203,15 +219,18 @@ final class ApplicationChecks {
             if (!seen.add(method)) continue;
             for (var call : inventory.calls(method)) {
                 pending.addAll(call.implementations());
-                if (persistence.effects.containsKey(call.instruction())) continue;
+                if (persistence.effects.containsKey(call.instruction())
+                        && !inventory.dependencies.containsKey(call.target().owner())) continue;
                 String owner = call.target().owner();
                 boolean indirect = inventory.is(owner, SPRING + "beans/factory/ObjectProvider")
                         || owner.equals("java/lang/Runnable") && call.target().name().equals("run")
                         || owner.equals("java/util/concurrent/Callable") && call.target().name().equals("call")
-                        || exclusive.containsKey(method) && owner.startsWith("java/util/function/");
+                        || owner.startsWith("java/util/function/");
+                var dependency = inventory.dependencies.get(owner);
                 if (inventory.unresolved(call) || indirect && call.instance() && call.implementations().isEmpty() && call.inputs().getFirst().stream()
                         .anyMatch(n -> !(n instanceof InvokeDynamicInsnNode))) {
                     inventory.violations.add("SK006: " + call.site() + inventory.path(method)
+                            + (dependency == null ? "" : " [" + dependency + "]")
                             + " unresolved protected dispatch; bind an inspected implementation");
                 }
             }
@@ -440,6 +459,30 @@ final class ApplicationChecks {
                         + ACTION + ";)Ljava/lang/Object;");
     }
 
+    private boolean synchronous(Call edge) {
+        if (!edge.reference()) return true;
+        var flow = inventory.flows.get(edge.caller());
+        for (var use : flow.operands.entrySet()) {
+            if (use.getKey().getOpcode() == ASTORE
+                    || use.getValue().stream().noneMatch(values -> values.contains(edge.instruction()))) continue;
+            var call = inventory.calls.get(use.getKey());
+            if (call == null || !call.instance()) return false;
+            var target = call.target();
+            if (!(target.owner().equals(SPRING + "jdbc/core/JdbcTemplate") && target.name().startsWith("query")
+                    || target.owner().equals(SPRING + "transaction/support/TransactionTemplate")
+                    && target.name().matches("execute|executeWithoutResult"))) return false;
+        }
+        return true;
+    }
+
+    // A cross-module helper cannot be private. Require a fixed static call, never a callback or registration.
+    private boolean externalHelper(Method method) {
+        var declaration = inventory.methods.get(method);
+        return inventory.dependencies.containsKey(method.owner()) && (declaration.access & ACC_STATIC) != 0
+                && declaration.visibleAnnotations == null && !method.name().equals("main")
+                && inventory.callers(method).stream().allMatch(edge -> edge.instruction().getOpcode() == INVOKESTATIC);
+    }
+
     /** Propagate a role only if *all* incoming edges are accounted for. A second ordinary caller breaks exclusivity. */
     private void identifyExclusiveRoles() {
         for (Method method : inventory.methods.keySet()) {
@@ -459,13 +502,13 @@ final class ApplicationChecks {
         do {
             changed = false;
             for (Method method : inventory.methods.keySet()) {
-                if (!inventory.privateMethod(method) || exclusive.containsKey(method) || inventory.entry(method)
+                if (!inventory.privateMethod(method) && !externalHelper(method) || exclusive.containsKey(method) || inventory.entry(method)
                         || inventory.callers(method).isEmpty()) continue;
                 Set<Role> incoming = new LinkedHashSet<>();
                 for (Call edge : inventory.callers(method)) {
                     Role bound = bindings.get(edge.instruction());
                     if (bound != null) incoming.add(bound);
-                    else if (exclusive.containsKey(edge.caller())) incoming.addAll(exclusive.get(edge.caller()));
+                    else if (exclusive.containsKey(edge.caller()) && synchronous(edge)) incoming.addAll(exclusive.get(edge.caller()));
                     else { incoming.clear(); break; }
                 }
                 if (!incoming.isEmpty()) {

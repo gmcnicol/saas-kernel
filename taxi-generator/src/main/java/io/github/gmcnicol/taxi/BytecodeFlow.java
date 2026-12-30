@@ -4,6 +4,7 @@ import static org.objectweb.asm.Opcodes.*;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.BitSet;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
@@ -44,6 +45,13 @@ final class BytecodeFlow {
 
     BytecodeFlow(MethodNode method) {
         if (method.instructions.size() == 0) return;
+        var handlers = new HashMap<AbstractInsnNode, List<AbstractInsnNode>>();
+        for (var block : method.tryCatchBlocks) {
+            for (var node = block.start.getNext(); node != block.end; node = node.getNext()) {
+                if (node.getOpcode() == ATHROW) handlers.computeIfAbsent(node, ignored -> new ArrayList<>()).add(block.handler);
+            }
+        }
+        controls(method.instructions, handlers);
         Frame start = new Frame();
         if ((method.access & ACC_STATIC) == 0) parameter(start, 1);
         for (Type type : Type.getArgumentTypes(method.desc)) parameter(start, type.getSize());
@@ -55,6 +63,10 @@ final class BytecodeFlow {
             for (var block : method.tryCatchBlocks) {
                 int index = method.instructions.indexOf(node);
                 if (index >= method.instructions.indexOf(block.start) && index < method.instructions.indexOf(block.end)) {
+                    if (node.getOpcode() == ATHROW) {
+                        operands.put(block.handler, List.of());
+                        depend(block.handler, Set.of(node));
+                    }
                     Frame handler = frame.copy(method.maxLocals);
                     handler.push(Set.of(block.handler), 1);
                     merge(block.handler, handler);
@@ -64,25 +76,24 @@ final class BytecodeFlow {
             execute(node, after);
             for (var next : successors(node)) merge(next, after);
         }
-        // A branch choosing constants (e.g. count > 0 ? "yes" : "no") also conveys information.
         for (var node : method.instructions) {
             if (!operands.containsKey(node)) continue;
+            // Keep aliases exact for other analyses. A conditional load/store may select two existing
+            // values (not just constants), so carry its decision to the consumer, not to both producers.
+            var inputs = operands.get(node);
+            for (int i = 0; i < inputs.size(); i++) {
+                var input = inputs.get(i);
+                if (input.stream().noneMatch(BytecodeFlow::branch)) continue;
+                var producers = new LinkedHashSet<>(input);
+                for (var value : input) if (branch(value)) {
+                    depend(node, Set.of(value));
+                    producers.remove(value);
+                }
+                inputs.set(i, producers);
+            }
             if (node.getOpcode() >= IRETURN && node.getOpcode() <= ARETURN) returns.add(node);
             if (arrayStore(node)) {
-                var inputs = operands.get(node);
                 for (var array : inputs.getFirst()) depend(array, inputs.getLast());
-            }
-            if (node instanceof JumpInsnNode && node.getOpcode() != GOTO
-                    || node instanceof TableSwitchInsnNode || node instanceof LookupSwitchInsnNode) {
-                var arms = successors(node).stream().map(BytecodeFlow::reachable).toList();
-                var controlled = new HashSet<AbstractInsnNode>();
-                var common = new HashSet<>(arms.getFirst());
-                for (var arm : arms) {
-                    controlled.addAll(arm);
-                    common.retainAll(arm);
-                }
-                controlled.removeAll(common);
-                for (var dependent : controlled) depend(dependent, Set.of(node));
             }
         }
         before.clear();
@@ -100,6 +111,65 @@ final class BytecodeFlow {
 
     void depend(AbstractInsnNode node, Set<AbstractInsnNode> values) {
         extra.computeIfAbsent(node, ignored -> new HashSet<>()).addAll(values);
+    }
+
+    private static boolean branch(AbstractInsnNode node) {
+        return node instanceof JumpInsnNode && node.getOpcode() != GOTO
+                || node instanceof TableSwitchInsnNode || node instanceof LookupSwitchInsnNode;
+    }
+
+    private Set<AbstractInsnNode> selected(AbstractInsnNode node, Set<AbstractInsnNode> values) {
+        if (!extra.containsKey(node)) return values;
+        var selected = new LinkedHashSet<>(values);
+        for (var condition : extra.get(node)) if (branch(condition)) selected.add(condition);
+        return selected;
+    }
+
+    // A decision controls the instructions guaranteed on one successor but not on every path to
+    // exit (postdominators). Unlike reachability alone, this handles loop bodies and their joins.
+    private void controls(InsnList code, Map<AbstractInsnNode, List<AbstractInsnNode>> handlers) {
+        var branches = new ArrayList<AbstractInsnNode>();
+        for (var node : code) if (branch(node)) branches.add(node);
+        if (branches.isEmpty()) return;
+        var post = new BitSet[code.size()];
+        boolean changed;
+        do {
+            changed = false;
+            for (int i = code.size() - 1; i >= 0; i--) {
+                var node = code.get(i);
+                var next = node.getOpcode() == ATHROW ? handlers.getOrDefault(node, List.of()) : successors(node);
+                BitSet common = next.isEmpty() ? new BitSet() : null;
+                for (var successor : next) {
+                    var path = post[code.indexOf(successor)];
+                    if (path == null) continue;
+                    if (common == null) common = (BitSet) path.clone();
+                    else common.and(path);
+                }
+                if (common == null) continue;
+                common.set(i);
+                if (!common.equals(post[i])) {
+                    post[i] = common;
+                    changed = true;
+                }
+            }
+        } while (changed);
+        for (var branch : branches) {
+            var controlled = new BitSet();
+            for (var next : successors(branch)) {
+                var path = post[code.indexOf(next)];
+                if (path == null) {
+                    // An arm without a normal exit has no join.
+                    for (var dependent : reachable(next)) depend(dependent, Set.of(branch));
+                } else controlled.or(path);
+            }
+            var common = post[code.indexOf(branch)];
+            if (common != null) controlled.andNot(common);
+            controlled.stream().forEach(i -> depend(code.get(i), Set.of(branch)));
+        }
+    }
+
+    static boolean repeated(AbstractInsnNode node) {
+        return successors(node).stream().anyMatch(next -> reachable(next).contains(node));
     }
 
     private static Set<AbstractInsnNode> reachable(AbstractInsnNode start) {
@@ -169,12 +239,12 @@ final class BytecodeFlow {
             }
             case ILOAD, FLOAD, ALOAD, LLOAD, DLOAD -> {
                 var values = f.slots.get(((VarInsnNode) node).var);
-                f.push(values, op == LLOAD || op == DLOAD ? 2 : 1);
+                f.push(selected(node, values), op == LLOAD || op == DLOAD ? 2 : 1);
             }
             case ISTORE, FSTORE, ASTORE, LSTORE, DSTORE -> {
                 var value = f.pop(op == LSTORE || op == DSTORE ? 2 : 1);
                 inputs.add(value);
-                f.slots.set(((VarInsnNode) node).var, value);
+                f.slots.set(((VarInsnNode) node).var, selected(node, value));
             }
             case IINC -> {
                 int slot = ((IincInsnNode) node).var;

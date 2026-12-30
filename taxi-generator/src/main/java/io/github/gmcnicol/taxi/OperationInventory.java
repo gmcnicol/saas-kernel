@@ -39,6 +39,7 @@ final class OperationInventory {
         }
     }
 
+    final Map<String, String> dependencies = new LinkedHashMap<>();
     final Map<String, ClassNode> classes = new LinkedHashMap<>();
     final Map<Method, MethodNode> methods = new LinkedHashMap<>();
     final Map<Method, BytecodeFlow> flows = new LinkedHashMap<>();
@@ -53,15 +54,22 @@ final class OperationInventory {
     final Map<Call, Set<AbstractInsnNode>> elements = new HashMap<>();
     private final Map<String, Set<String>> ancestry = new HashMap<>();
 
-    OperationInventory(Path directory, Set<String> generated) throws IOException {
+    OperationInventory(Path directory, Set<String> generated, Map<Path, String> artifacts)
+            throws IOException, org.apache.maven.plugin.MojoFailureException {
         try (var paths = Files.walk(directory)) {
             for (Path file : paths.filter(p -> p.toString().endsWith(".class")).sorted().toList()) {
                 var type = new ClassNode();
                 new ClassReader(Files.readAllBytes(file)).accept(type, ClassReader.SKIP_FRAMES);
                 if (generated.contains(type.name + ".class")) continue;
                 classes.put(type.name, type);
-                for (var method : type.methods) methods.put(new Method(type.name, method.name, method.desc), method);
             }
+        }
+        var boundary = new DependencyBoundary(this, artifacts);
+        boundary.expand(generated);
+        // Never analyse a partial dependency graph after hitting an inspection limit.
+        if (!violations.isEmpty()) throw new org.apache.maven.plugin.MojoFailureException(String.join("\n", violations));
+        for (var type : classes.values()) {
+            for (var method : type.methods) methods.put(new Method(type.name, method.name, method.desc), method);
         }
         methods.forEach(this::inspect);
         for (var call : calls.values()) {
@@ -73,6 +81,7 @@ final class OperationInventory {
                     }
                 }
             }
+            boundary.check(call, generated);
             if (ancestors(call.target.owner).stream().anyMatch(owner -> dynamicDispatch(owner, call.target.name))) violations.add("SK006: " + call.site() + path(call.caller)
                     + " has unresolved dispatch or registration; bind a fixed inspected implementation");
         }
@@ -100,23 +109,35 @@ final class OperationInventory {
     List<Call> callers(Method method) { return callers.getOrDefault(method, List.of()); }
     List<Call> calls(Method method) { return outgoing.getOrDefault(method, List.of()); }
 
+    static boolean route(String annotation) {
+        return annotation.startsWith("L" + SPRING + "web/bind/annotation/")
+                && (annotation.endsWith("Mapping;") || annotation.endsWith("ExceptionHandler;"))
+                || annotation.endsWith("/MessageMapping;") || annotation.endsWith("/QueryMapping;")
+                || annotation.endsWith("/MutationMapping;") || annotation.endsWith("/SchemaMapping;");
+    }
+
+    static boolean job(String annotation) {
+        return annotation.matches(".*/(Scheduled|Schedules|Async|EventListener|TransactionalEventListener|"
+                + "KafkaListener|RabbitListener|JmsListener|PostConstruct|PreDestroy);");
+    }
+
     private void inspect(Method id, MethodNode method) {
         for (String parent : ancestors(id.owner)) {
             var declaration = methods.get(new Method(parent, id.name, id.desc));
             if (declaration == null) continue;
             for (String annotation : annotations(declaration.visibleAnnotations)) {
-                if (annotation.startsWith("L" + SPRING + "web/bind/annotation/")
-                        && (annotation.endsWith("Mapping;") || annotation.endsWith("ExceptionHandler;"))
-                        || annotation.endsWith("/MessageMapping;") || annotation.endsWith("/QueryMapping;")
-                        || annotation.endsWith("/MutationMapping;") || annotation.endsWith("/SchemaMapping;")) routes.add(id);
+                if (route(annotation)) routes.add(id);
                 if (annotation.equals(BEAN)) beans.add(id);
-                if (annotation.matches(".*/(Scheduled|Schedules|Async|EventListener|TransactionalEventListener|"
-                        + "KafkaListener|RabbitListener|JmsListener|PostConstruct);")) jobs.add(id);
+                if (job(annotation)) jobs.add(id);
             }
         }
         if (id.name.equals("run") && (is(id.owner, "java/lang/Runnable") || is(id.owner, SPRING + "boot/ApplicationRunner")
                 || is(id.owner, SPRING + "boot/CommandLineRunner")) || id.name.equals("onApplicationEvent")
                 && is(id.owner, SPRING + "context/ApplicationListener")) jobs.add(id);
+        if ((method.access & ACC_NATIVE) != 0) {
+            violations.add("SK006: " + id.display() + path(id)
+                    + " native operation; supply an inspected Java implementation");
+        }
         BytecodeFlow flow;
         try {
             flow = new BytecodeFlow(method);
@@ -144,7 +165,14 @@ final class OperationInventory {
                 }
                 target = new Method(handle.getOwner(), handle.getName(), handle.getDesc());
                 virtual = handle.getTag() == H_INVOKEVIRTUAL || handle.getTag() == H_INVOKEINTERFACE;
-            } else continue;
+            } else {
+                if (node instanceof LdcInsnNode constant && (constant.cst instanceof Handle
+                        || constant.cst instanceof org.objectweb.asm.ConstantDynamic)) {
+                    violations.add("SK006: " + id.display() + ":" + line + path(id)
+                            + " unresolved dynamic constant; use a fixed inspected callback");
+                }
+                continue;
+            }
             if (!flow.operands.containsKey(node)) continue;
             var operands = flow.operands.get(node);
             var implementations = implementations(target, virtual);
@@ -204,7 +232,9 @@ final class OperationInventory {
         if (call.instance() && call.inputs.getFirst().stream().allMatch(n -> n instanceof InvokeDynamicInsnNode
                 && calls.containsKey(n) && !calls.get(n).implementations.isEmpty())) return false;
         var declaration = methods.get(call.target);
-        return declaration != null && (declaration.access & ACC_NATIVE) != 0
+        return dependencies.containsKey(call.target.owner) && call.implementations.isEmpty()
+                || call.implementations.stream().anyMatch(impl -> (methods.get(impl).access & ACC_NATIVE) != 0)
+                || declaration != null && (declaration.access & ACC_NATIVE) != 0
                 || call.implementations.isEmpty() && ancestors(call.target.owner).stream().anyMatch(owner -> {
                     var method = methods.get(new Method(owner, call.target.name, call.target.desc));
                     return method != null && (method.access & ACC_ABSTRACT) != 0;
@@ -214,7 +244,13 @@ final class OperationInventory {
     private static boolean dynamicDispatch(String owner, String name) {
         return owner.startsWith("java/lang/reflect/") && Set.of("invoke", "newInstance").contains(name)
                 || owner.equals("java/lang/invoke/MethodHandle") && name.startsWith("invoke")
-                || owner.equals("java/lang/Class") && name.equals("newInstance")
+                || owner.equals("java/lang/invoke/MethodHandleProxies") && name.equals("asInterfaceInstance")
+                || owner.equals("java/beans/Statement") && name.equals("execute")
+                || owner.equals("java/beans/Expression") && name.matches("execute|getValue")
+                || owner.equals("java/lang/Class") && Set.of("newInstance", "forName").contains(name)
+                || owner.equals("java/lang/ClassLoader") && name.equals("loadClass")
+                || Set.of("java/lang/System", "java/lang/Runtime").contains(owner) && name.matches("load|loadLibrary|exec")
+                || owner.equals("java/lang/ProcessBuilder") && name.startsWith("start")
                 || owner.equals("java/lang/reflect/Proxy") && name.equals("newProxyInstance")
                 || owner.equals("java/lang/invoke/MethodHandles$Lookup") && name.startsWith("define")
                 || owner.startsWith("javax/script/") && name.equals("eval")
@@ -234,7 +270,8 @@ final class OperationInventory {
     String path(Method from) {
         var paths = new LinkedHashMap<Method, String>();
         var queue = new ArrayDeque<>(List.of(from));
-        paths.put(from, "");
+        String origin = dependencies.get(from.owner());
+        paths.put(from, origin == null ? "" : " [" + origin + "]");
         while (!queue.isEmpty()) {
             var next = queue.remove();
             if (entry(next)) return paths.get(next);
@@ -242,6 +279,6 @@ final class OperationInventory {
                 if (paths.putIfAbsent(call.caller, paths.get(next) + " <- " + call.location()) == null) queue.add(call.caller);
             }
         }
-        return "";
+        return paths.get(from);
     }
 }

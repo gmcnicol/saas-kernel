@@ -1,0 +1,82 @@
+"""Installed in disposable promotion test repos in place of the external Maven harness."""
+import argparse
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import uuid
+
+from conformance_cases import CASES, REQUIRED_DETAILS
+
+parser = argparse.ArgumentParser()
+for option in ('--repository', '--stage', '--output'):
+    parser.add_argument(option, required=True, type=Path)
+parser.add_argument('--invocation', required=True)
+args = parser.parse_args()
+scenario = os.environ['SCENARIO']
+print('raw consumer output')
+args.output.mkdir()
+receipt = (args.stage / 'release.json').read_bytes()
+record = json.loads(receipt)
+version = record['version']
+rules = 'SK001-SK009/' + version
+cases = {}
+for name, (status, rule, tests) in CASES.items():
+    directory = args.output / name
+    directory.mkdir()
+    code = int(bool(rule))
+    detail = rule + ': ' + ' '.join(REQUIRED_DETAILS[name]) if rule else ''
+    (directory / 'maven.log').write_text('raw consumer output')
+    (directory / 'exit-code').write_text(str(code) + '\n')
+    (directory / 'cases.txt').write_text(''.join(f'Test.method{i}\n' for i in range(tests)))
+    run = report = ''
+    if status in ('pass', 'fail'):
+        run = str(uuid.uuid4())
+        module = 'keep-in-touch-crm' if name == 'crm' else 'ledgerling'
+        if scenario == 'reused-run' and name == 'remodelled':
+            run = cases['baseline']['run']
+        if scenario == 'wrong-module':
+            module = 'other'
+        fields = {'format-version': 1, 'origin': 'pinned', 'rules': rules, 'status': status, 'run': run,
+                  'module': f'io.github.gmcnicol:{module}:jar:{version}'}
+        for artifact in ('saas-kernel-taxi-generator', 'saas-kernel', 'saas-kernel-acceptance-contract'):
+            fields[artifact] = record['files'][f'{artifact}-{version}.jar']
+        if scenario == 'wrong-jar':
+            fields['saas-kernel'] = '0' * 64
+        if rule:
+            fields['diagnostic'] = 'BUILD FAILURE' if scenario == 'generic' else detail
+        else:
+            fields.update({'verified-cases': 1, 'verified-case.0': 'WorkflowTest#passed', 'operation-proof.version': 1})
+            for i in range(6 if name == 'extra-proven' else 4):
+                fields[f'operation-proof.{i}.case'] = f'operation-{i}'
+                fields[f'operation-proof.{i}.outcome'] = 'unverified' if scenario == 'partial-operation' else 'passed'
+        data = ''.join(f'{k}={v}\n' for k, v in fields.items()).replace(':', r'\:').encode()
+        (directory / 'result.properties').write_bytes(data)
+        report = sha256(data).hexdigest()
+    elif status == 'rejected' and tests:
+        run = str(uuid.uuid4())
+        report = sha256(detail.encode()).hexdigest()
+    cases[name] = {'exit': code, 'status': status, 'rule': rule, 'tests': tests, 'detail': detail,
+                   'run': run, 'report': report}
+
+results = {'schema': 1, 'source': record['sha'], 'tree': record['tree'], 'invocation': args.invocation,
+           'receipt': sha256(receipt).hexdigest(), 'rules': rules, 'cases': cases}
+if scenario == 'skipped':
+    del cases['history-false']
+elif scenario == 'failure':
+    cases['baseline']['status'] = 'fail'
+elif scenario == 'wrong-exit':
+    (args.output / 'project/exit-code').write_text('0')
+elif scenario == 'count-only':
+    (args.output / 'history/cases.txt').unlink()
+elif scenario == 'stale':
+    (args.output / 'incremental-disabled/result.properties').touch()
+elif scenario == 'wrong-invocation':
+    results['invocation'] = str(uuid.uuid4())
+elif scenario == 'wrong-receipt':
+    results['receipt'] = '0' * 64
+elif scenario == 'changed-stage':
+    next(args.stage.glob('*-sources.jar')).write_bytes(b'changed')
+(args.output / 'results.json').write_text(json.dumps(results))
+if scenario == 'nonzero':
+    raise SystemExit(1)

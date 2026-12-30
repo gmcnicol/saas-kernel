@@ -197,13 +197,18 @@ class OperationChecksTests {
         Path classes = compile(source.formatted(""));
         assertThrows(MojoFailureException.class, () -> checks.verify(classes, null));
         String job = "org/springframework/jdbc/core/Job.class";
-        String prefix = "v1|LEASE|org.springframework.jdbc.core.Job.run()V|queue|";
-        Path review = Files.writeString(work.resolve("operations"), prefix + PackageCheck.sha256(classes.resolve(job)));
+        String prefix = "v2|LEASE|org.springframework.jdbc.core.Job.run()V|queue|";
+        String approval = "|operators|" + java.time.Instant.now().plusSeconds(3600);
+        String operation = prefix + PackageCheck.sha256(classes.resolve(job));
+        Path review = Files.writeString(work.resolve("operations"), operation + "|operators|2000-01-01T00:00:00Z");
+        assertTrue(assertThrows(MojoFailureException.class, () -> checks.verify(classes, review))
+                .getMessage().contains("unexpired"));
+        Files.writeString(review, operation + approval);
         checks.verify(classes, review);
         assertTrue(checks.requiredContracts().contains("StorageLifecycleContract"));
         Path changed = compile(source.formatted("db.update(\"insert into history values (?)\", 1);"));
         assertTrue(assertThrows(MojoFailureException.class, () -> checks.verify(changed, review)).getMessage().contains("SK006:"));
-        Files.writeString(review, prefix + PackageCheck.sha256(changed.resolve(job)));
+        Files.writeString(review, prefix + PackageCheck.sha256(changed.resolve(job)) + approval);
         String message = assertThrows(MojoFailureException.class, () -> checks.verify(changed, review)).getMessage();
         assertTrue(message.contains("SK002:") && message.contains("writes history"), message);
     }

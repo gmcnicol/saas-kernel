@@ -29,7 +29,7 @@ jobs:
         id: version
         env:
           BASE_SHA: ${{ github.event.before }}
-        run: python3 scripts/release.py check-version "$BASE_SHA"
+        run: python3 scripts/release.py check-version "$BASE_SHA" --for-publication
 
   publish:
     needs: version
@@ -58,7 +58,7 @@ jobs:
           java-version: '25.0.4'
           cache: maven
           server-id: github
-      - name: Promote the successful pre-merge artifact without rebuilding
+      - name: Verify the pre-merge qualification and promote without rebuilding
         id: candidate
         run: python3 scripts/promote.py "$RUNNER_TEMP/kernel-release"
       - name: Verify exact source and artifact receipt
