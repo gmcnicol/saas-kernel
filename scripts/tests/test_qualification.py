@@ -33,6 +33,27 @@ class QualificationTests(PromotionFixture):
             with self.assertRaisesRegex(release.ReleaseError, '#108'):
                 release.require_publication_authority(version)
 
+    def test_unsuccessful_qualification_retains_only_safe_non_promotable_outcomes(self):
+        self.candidate('0.4.1')
+        for scenario, name, category, rule, observed in (
+                ('cache-miss', 'adoption', 'infrastructure', '', []),
+                ('unexpected-pass', 'project', 'conformance', 'SK002', []),
+                ('wrong-rule', 'baseline', 'conformance', '', ['SK003'])):
+            with self.subTest(scenario=scenario):
+                self.qualify(scenario)
+                directory = self.base / 'evidence-failure'
+                self.assertEqual([p.name for p in directory.iterdir()], ['failure.json'])
+                raw = (directory / 'failure.json').read_text()
+                self.assertNotIn('never-retain-this', raw)
+                report = json.loads(raw)
+                self.assertEqual(report['status'], 'failed')
+                case, = report['cases']
+                self.assertEqual((case['case'], case['category'], case['expected']['rule'], case['observed']['rules']),
+                                 (name, category, rule, observed))
+                self.assertNotEqual(case['expected']['exit'], case['observed']['exit'])
+                (directory / 'failure.json').unlink()
+                directory.rmdir()
+
     def test_no_receipt_on_missing_failed_or_unrelated_consumer_proof(self):
         self.candidate('0.4.1')
         for scenario in ('nonzero', 'failure', 'skipped', 'generic', 'wrong-exit', 'count-only', 'stale',
@@ -102,6 +123,8 @@ class QualificationWorkflowTests(unittest.TestCase):
             self.assertEqual(offsets, sorted(offsets))
             self.assertNotIn('continue-on-error', workflow)
             self.assertNotIn('always()', workflow[:offsets[-1]])
+        self.assertIn("if: failure() && steps.qualification.outcome == 'failure'", build)
+        self.assertIn('kernel-qualification-failure/failure.json', build)
         self.assertIn("if: steps.registry.outputs.state == 'empty'", publish)
         self.assertNotIn('scripts/qualification.py', publish)
 

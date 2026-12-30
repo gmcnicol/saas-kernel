@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -104,6 +105,60 @@ def verify_qualification(directory, stage, record, build, checksum):
             'Qualification does not match the successful build, stage and external results')
 
 
+def failure_case(path, name):
+    """Never copy logs, exception text, commands, paths or arbitrary Maven properties into CI evidence."""
+    status, rule, tests = CASES[name]
+    code = (path / 'exit-code').read_text().strip() if (path / 'exit-code').is_file() else ''
+    log = (path / 'maven.log').read_text(errors='replace') if (path / 'maven.log').is_file() else ''
+    rules = sorted(set(re.findall(r'\bSK00[1-9](?=[: ])', log)))
+    observed = {'exit': int(code) if re.fullmatch(r'-?\d{1,3}', code) else None, 'rules': rules}
+    category, reason = 'conformance', 'unexpected-verdict-or-proof'
+    if not rules and code != '0':
+        category, reason = 'infrastructure', 'maven-not-completed'
+        for marker, cause in (('offline mode', 'offline-dependency'), ('Could not resolve', 'dependency-resolution'),
+                              ('Non-resolvable parent', 'parent-pom'), ('No space left', 'disk-full'),
+                              ('Disk quota exceeded', 'disk-quota'), ('Permission denied', 'permission'),
+                              ('valid Docker environment', 'docker'), ('ContainerLaunchException', 'container'),
+                              ('Cannot load packaged Cedar', 'native-cedar'), ('UnsupportedClassVersion', 'jdk'),
+                              ('COMPILATION ERROR', 'compile'), ('There are test failures', 'test-failure')):
+            if marker in log:
+                reason = cause
+                break
+        # Only identify public Maven inputs independently present in the Invoker repository.
+        cache = ROOT / 'taxi-generator/target/local-repository'
+        missing = set()
+        for group, artifact, ext, version in re.findall(
+                r'\b([a-z][a-z0-9.]+):([a-z][a-z0-9.-]+):(jar|pom):([0-9][0-9.]+)\b', log):
+            if (cache / group.replace('.', '/') / artifact / version / f'{artifact}-{version}.{ext}').is_file():
+                missing.add(f'{group}:{artifact}:{ext}:{version}')
+        if missing:
+            observed['invoker-inputs'] = sorted(missing)[:10]
+    return {'case': name, 'category': category, 'reason': reason,
+            'expected': {'exit': int(bool(rule)), 'rule': rule, 'status': status, 'tests': tests}, 'observed': observed}
+
+
+def record_failure(output, results, invocation, phase, code):
+    failed = [failure_case(results / name, name) for name in CASES
+              if (results / name).is_dir() and not (results / name / 'cases.txt').exists()]
+    report = {'status': 'failed', 'phase': phase, 'invocation': invocation, 'consumer-exit': code, 'cases': failed}
+    transcript = results.parent / 'consumer.log'
+    if transcript.is_file():
+        summary = transcript.read_text(errors='replace')
+        for token, reason in (('FileNotFoundError', 'missing-file'), ('No such file', 'missing-file'),
+                              ('No space left', 'disk-full'), ('Permission denied', 'permission'),
+                              ('Invalid cross-device link', 'cross-device'), ('SyntaxError', 'python-syntax'),
+                              ('Traceback', 'harness-exception'), ('Unexpected', 'unexpected-result'),
+                              ('Passing test', 'test-inventory'), ('changed', 'changed-input'),
+                              ('resolve', 'dependency-resolution'), ('Conformance regression failed', 'case-assertion')):
+            if token in summary:
+                report['consumer-signal'] = reason
+                break
+    directory = external_directory(ROOT, output.with_name(output.name + '-failure'), new=True)
+    directory.mkdir(mode=0o700)
+    (directory / 'failure.json').write_text(json.dumps(report, indent=2, sort_keys=True) + '\n')
+    print('Qualification failure: ' + json.dumps(report, sort_keys=True), file=sys.stderr)
+
+
 def qualify(repository, stage, output):
     stage = external_directory(ROOT, stage)
     output = external_directory(ROOT, output, new=True)
@@ -120,11 +175,19 @@ def qualify(repository, stage, output):
         results = Path(scratch) / 'results'
         command = [sys.executable, 'scripts/test-conformance.py', '--repository', str(repository),
                    '--stage', str(stage), '--output', str(results), '--invocation', invocation]
-        process = subprocess.run(command, cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
-        require(process.returncode == 0, 'External consumer qualification failed')
-        require(verify(ROOT, stage) == record and read_file(stage / 'SHA256SUMS', MAX_METADATA) == checksums,
-                'Stage changed during qualification')
-        files = evidence(results, stage, record, build, invocation)
+        phase, code = 'consumer', None
+        try:
+            with (Path(scratch) / 'consumer.log').open('wb') as stream:
+                code = subprocess.run(command, cwd=ROOT, stdout=stream, stderr=subprocess.STDOUT).returncode
+            require(code == 0, 'External consumer qualification failed')
+            phase = 'stage-recheck'
+            require(verify(ROOT, stage) == record and read_file(stage / 'SHA256SUMS', MAX_METADATA) == checksums,
+                    'Stage changed during qualification')
+            phase = 'evidence-validation'
+            files = evidence(results, stage, record, build, invocation)
+        except (ReleaseError, OSError, KeyError, ValueError, TypeError):
+            record_failure(output, results, invocation, phase, code)
+            raise
     output.mkdir(mode=0o700)
     for name, data in files.items():
         path = output / name

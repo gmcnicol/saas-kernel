@@ -140,6 +140,14 @@ jobs:
         run: |
           python3 scripts/qualification.py --repository "$HOME/.m2/repository" \
             --stage "$RUNNER_TEMP/kernel-release" --output "$RUNNER_TEMP/kernel-qualification"
+      - name: Retain sanitised qualification failure only
+        if: failure() && steps.qualification.outcome == 'failure'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: failed-consumers-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/kernel-qualification-failure/failure.json
+          retention-days: 7
+          if-no-files-found: error
       - name: Retain validated qualification and safe evidence
         if: steps.version.outputs.release == 'true'
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6

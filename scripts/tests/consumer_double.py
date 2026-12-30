@@ -27,6 +27,12 @@ for name, (status, rule, tests) in CASES.items():
     code = int(bool(rule))
     detail = rule + ': ' + ' '.join(REQUIRED_DETAILS[name]) if rule else ''
     (directory / 'maven.log').write_text('raw consumer output')
+    if (scenario, name) in {('cache-miss', 'adoption'), ('unexpected-pass', 'project'), ('wrong-rule', 'baseline')}:
+        message = {'cache-miss': 'Cannot access central in offline mode', 'unexpected-pass': 'BUILD SUCCESS',
+                   'wrong-rule': '[ERROR] SK003: synthetic data'}[scenario]
+        (directory / 'maven.log').write_text('password=never-retain-this\n' + message)
+        (directory / 'exit-code').write_text('0' if scenario == 'unexpected-pass' else '1')
+        raise SystemExit('raw consumer output never-retain-this')
     (directory / 'exit-code').write_text(str(code) + '\n')
     (directory / 'cases.txt').write_text(''.join(f'Test.method{i}\n' for i in range(tests)))
     run = report = ''
