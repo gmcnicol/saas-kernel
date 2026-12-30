@@ -263,9 +263,16 @@ def check_project(result, evidence):
                  if set(fields[op + '.roles'].split(',')) == roles]
     require(sorted(projected) == ['project', 'shared_history'], 'Missing exclusive Project and history projection')
     if evidence.name != 'remodelled':
-        control = (evidence.parent / 'remodelled/result.properties').read_text().splitlines()
-        for key in ('semantic-index', 'semantic-pack.checksum', 'authorisation.checksum'):
-            require(f'{key}={fields[key]}' in control, f'{key} changed alongside the extra write')
+        # The pack includes the compiled projector factory. Moving the helper changes that
+        # factory; adding a bypass to the same multi-module fixture must not change it again.
+        paired = evidence.name in ('dependency-project', 'dependency-history')
+        control = evidence.parent / ('dependency-positive' if paired else 'remodelled') / 'result.properties'
+        reference = control.read_text().splitlines()
+        keys = ['semantic-index', 'authorisation.checksum']
+        if evidence.name != 'dependency-positive':
+            keys.append('semantic-pack.checksum')
+        for key in keys:
+            require(f'{key}={fields[key]}' in reference, f'{evidence.name}: {key} differs from {control.parent.name}')
 
 
 def check_result(target, evidence, log, code, flag, rule, write, identities):
@@ -481,9 +488,13 @@ def regression(work, output, version, identities, reactor, library):
         incremental = pool.submit(run, 'incremental-disabled')
         crm = pool.submit(run, 'crm')
         run('remodelled')
+        external = pool.submit(run, 'dependency-positive')
         jobs = [pool.submit(run, name) for name in CASES
-                if name not in ('adoption', 'baseline', 'incremental-disabled', 'crm', 'remodelled', 'stale')]
+                if name not in ('adoption', 'baseline', 'incremental-disabled', 'crm', 'remodelled', 'stale',
+                                'dependency-positive', 'dependency-project', 'dependency-history')]
         try:
+            external.result()
+            jobs.extend(pool.submit(run, name) for name in ('dependency-project', 'dependency-history'))
             for job in as_completed([incremental, crm, *jobs]):
                 job.result()
         finally:
