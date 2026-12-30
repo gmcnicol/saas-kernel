@@ -49,7 +49,17 @@ final class ContractProof {
         try {
             var operations = application == null ? Map.<String, List<OperationProof.Required>>of()
                     : OperationProof.required(application, index, report);
-            var expected = ContractCases.expected(library, tests, build, required, mappings, operations);
+            var exact = new java.util.TreeMap<String, String>();
+            if ("2".equals(report.getProperty("profile.schema"))) {
+                for (String key : index.stringPropertyNames()) {
+                    if (!key.startsWith("action.")) continue;
+                    var action = index.getProperty(key).split("\\|");
+                    exact.put(action[0], action[1] + "|" + report.getProperty("profile.events." + action[0])
+                            + "|caller-exact|transaction,actor,rollback,commit,receipts,replay,conflict,erasure");
+                }
+            }
+            var expected = ContractCases.expected(library, tests, build, required, mappings, operations,
+                    exact.isEmpty() ? "" : exact.toString());
             String sites = operations.values().stream().flatMap(List::stream).map(OperationProof.Required::site)
                     .collect(java.util.stream.Collectors.joining("; "));
             String context = sites.isEmpty() ? "" : " for " + sites;
@@ -83,6 +93,7 @@ final class ContractProof {
                             + test + context);
                 }
             }
+            exact.forEach((action, evidence) -> report.setProperty("caller-proof." + action, evidence));
             operations.values().forEach(items -> items.forEach(item -> {
                 // The listener digest above matched the ordered checkpoints emitted by this dispatch.
                 report.setProperty(item.key() + "observed", item.evidence().substring(item.evidence().lastIndexOf('|') + 1));

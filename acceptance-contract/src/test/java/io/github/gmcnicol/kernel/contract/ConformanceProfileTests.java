@@ -74,6 +74,27 @@ class ConformanceProfileTests {
         rejects(pin);
     }
 
+    @Test void scopedProfilesRequireUnambiguousOwnersAndExplicitUpgradeObligations() throws IOException {
+        String v2 = ID.replace("schema=1", "schema=2");
+        String two = PROFILE.replace(ID, v2).replace("projection=example.Projection\n", "")
+                .replace("scope=", "scope.example.Projection=").replace("cutover=2", "cutover=none")
+                + "scope.example.Parcel=parcel,shipment,parcel_id,applied,other,PRIVATE\n";
+        var review = ConformanceProfile.load(root, issue(v2, two), "application", NOW);
+        assertEquals("shipment", review.scope("example.Parcel")[1]);
+        assertThrows(AssertionError.class, () -> review.scope("example.Missing"));
+        assertEquals("history", review.scope("example.Projection")[1]);
+        for (String broken : List.of(two.replace("parcel,shipment", "parcel,history"),
+                two.replace("parcel,shipment", "history,shipment"), two.replace("parcel,shipment", "other,shipment"),
+                two.replace("parcel_id,applied,other,PRIVATE", "parcel_id,applied,other,WORKER_INSERT"),
+                two.replace("parcel_id", "parcel.id"), two.replace("predecessors=1", "predecessors=none"),
+                two.replace("cutover=none\n", ""), two.replace("cutover=none", "cutover=2"),
+                two.replace("scope.example.Parcel=", "scope.example.Projection="))) rejects(issue(v2, broken));
+        String first = two.replace("migrations=1,2", "migrations=1").replace("predecessors=1", "predecessors=none")
+                .replaceAll("(?m)^2=.*$", "");
+        assertTrue(ConformanceProfile.load(root, issue(v2, first), "application", NOW).scoped());
+        rejects(issue(v2, first.replace("predecessors=none\n", "")));
+    }
+
     @Test void evenPinnedReviewsCannotChangeRulesOrWaiveInvariants() throws IOException {
         for (String change : List.of("schema=2", "version=2.0", "rules=SK001/0.4.0", "exceptions=waive",
                 "receipts=payload", "erasure=optional", "lifecycle=archive", "predecessors=1,1", "predecessors=2",

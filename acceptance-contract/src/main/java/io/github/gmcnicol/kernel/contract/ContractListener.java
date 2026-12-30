@@ -90,7 +90,8 @@ public final class ContractListener implements TestExecutionListener {
         }
         var segment = id.getLastSegment();
         String child = segment.getType().equals("dynamic-test") ? segment.getValue() + ":" + test.getDisplayName() : "";
-        if (owner == HttpRouteContract.class) {
+        if (owner == HttpRouteContract.class || owner == StorageLifecycleContract.class && profile.scoped()
+                && source.getMethodName().equals("promotesPendingInputAndRetainsOnlyReferencesAfterErasure")) {
             child = OPERATIONS.get();
             OPERATIONS.remove();
         }

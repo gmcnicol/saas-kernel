@@ -57,7 +57,11 @@ final class DisclosureDestination implements AuthorisedDisclosures.Sink, AutoClo
     void denied(Runnable release) throws Exception {
         int prior = calls;
         run(() -> assertThrowsExactly(AuthorisationDeniedException.class, release::run));
-        assertTrue(calls == prior && Files.notExists(file) && records.isEmpty(), "SK003: unexpected destination effect");
+        expectIdle(prior);
+    }
+
+    void expectIdle(int expectedCalls) {
+        assertTrue(calls == expectedCalls && Files.notExists(file) && records.isEmpty(), "SK003: unexpected destination effect");
     }
 
     private void run(Runnable release) throws Exception {

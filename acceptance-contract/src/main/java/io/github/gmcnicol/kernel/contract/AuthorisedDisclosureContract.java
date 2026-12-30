@@ -365,6 +365,7 @@ public interface AuthorisedDisclosureContract<P> {
     @org.junit.jupiter.api.TestFactory default java.util.stream.Stream<org.junit.jupiter.api.DynamicTest> boundedDestinations() {
         return java.util.stream.Stream.of("file", "jul", "queue", "worker").map(destination ->
                 org.junit.jupiter.api.DynamicTest.dynamicTest(destination, () -> {
+                    destinationAuthority(destination);
                     for (String change : List.of("purpose", "tenant", "actor", "source", "revoked", "expired")) {
                         var f = disclosureFixture();
                         var request = f.request();
@@ -396,6 +397,62 @@ public interface AuthorisedDisclosureContract<P> {
                         }
                     }
                 }));
+    }
+
+    private void destinationAuthority(String kind) throws Exception {
+        var f = disclosureFixture();
+        var request = f.request();
+        var clock = new EffectiveCapabilityContract.TestClock();
+        var until = clock.instant().plusSeconds(10);
+        var before = new OperationState(disclosureDatabase());
+        try (var first = new DisclosureDestination(kind); var second = new DisclosureDestination(kind)) {
+            var primary = new ReviewedDelivery<>(disclosures(), f.source(), first, clock);
+            var secondary = new ReviewedDelivery<>(disclosures(), f.source(), second, clock);
+            primary.grant(request, "export", until);
+            var original = primary.prepare(request, "export");
+            first.deliver(() -> primary.send(original, request, "export", json()), f.json());
+            second.denied(() -> secondary.prepare(request, "export"));
+            second.denied(() -> secondary.send(original, request, "export", json()));
+
+            // Same actor, purpose, mechanism and expiry. Even two valid grants are not interchangeable.
+            secondary.grant(request, "export", until);
+            second.denied(() -> secondary.send(original, request, "export", json()));
+            var separate = secondary.prepare(request, "export");
+            second.deliver(() -> secondary.send(separate, request, "export", json()), f.json());
+            first.denied(() -> primary.send(separate, request, "export", json()));
+            second.denied(() -> secondary.send(separate, request, "other", json()));
+            for (boolean tenant : List.of(true, false)) {
+                var other = new ReadRequest<>(tenant ? request.tenantId() + "-other" : request.tenantId(),
+                        tenant ? request.principal() : new Principal(request.principal().type(), "other"),
+                        request.scope(), request.type(), request.fields(), request.bundleId(), request.bundleChecksum(), request.limits());
+                second.denied(() -> secondary.prepare(other, "export"));
+                second.denied(() -> secondary.send(separate, other, "export", json()));
+            }
+            second.denied(() -> secondary.send(separate, request, "export", (views, output) -> {
+                json().format(views, output);
+                secondary.revoke();
+            }));
+            Runnable retry = () -> secondary.send(separate, request, "export", json());
+            second.denied(retry);
+            secondary.grant(request, "export", until);
+            clock.advanceSeconds(1);
+            second.denied(retry);
+            var renewed = secondary.prepare(request, "export");
+            clock.advanceSeconds(9);
+            second.denied(() -> secondary.send(renewed, request, "export", json()));
+            second.denied(() -> secondary.prepare(request, "export"));
+            first.expectIdle(1);
+            second.expectIdle(1);
+            before.expect(Map.of());
+
+            primary.grant(request, "export", clock.instant().plusSeconds(10));
+            var fresh = primary.prepare(request, "export");
+            f.change().accept(Change.REVISION);
+            var afterChange = new OperationState(disclosureDatabase());
+            first.denied(() -> primary.send(fresh, request, "export", json()));
+            second.expectIdle(1);
+            afterChange.expect(Map.of());
+        }
     }
 
     @Test default void delayedWorkerRetryRechecksTheOriginalLineageBeforeAnySecondEffect() {

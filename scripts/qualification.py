@@ -31,7 +31,7 @@ def check_report(name, case, data, record, seen):
     for artifact in (GENERATOR, RUNTIME, CONTRACT):
         expected[artifact] = record['files'][f'{artifact}-{version}.jar']
     require(case['report'] == digest(data) and expected.items() <= report.items(), 'Wrong report identity: ' + name)
-    if case['status'] == 'pass' or name == 'crm':
+    if case['status'] == 'pass' or name in ('crm', 'multi-unproved', 'multi-cross-scope'):
         folder, pin = review(name)
         approval = read_file(folder / 'approval.properties', MAX_METADATA)
         profile = read_file(folder / 'profile.properties', MAX_METADATA)
@@ -44,18 +44,46 @@ def check_report(name, case, data, record, seen):
                         ('application', 'purpose', 'authority', 'version', 'provenance', 'from', 'until')),
                 'Wrong profile or approval: ' + name)
     if case['status'] == 'pass':
-        operations = 6 if name == 'extra-proven' else 4
+        operations = {'extra-proven': 6, 'multi-workflow': 5}.get(name, 4)
+        scoped = identity['schema'] == '2'
+        pending = set()
+        if scoped:
+            pins = properties(profile)
+            require(report['profile.schema'] == '2' and report['profile.predecessors'] == pins['predecessors'],
+                    'Wrong workflow profile: ' + name)
+            pending = {(route, key.removeprefix('operations.')) for key, value in pins.items()
+                       if key.startswith('operations.') for route in value.split(',')}
+            exact = {'caller-proof.' + action: pins['owner.' + action].split('|')[0] + '|' + pins['events.' + action]
+                     + '|caller-exact|transaction,actor,rollback,commit,receipts,replay,conflict,erasure'
+                     for _, action in pending}
+            require(exact == {k: v for k, v in report.items() if k.startswith('caller-proof.')},
+                    'Missing or mismatched exact execution: ' + name)
         modes = []
         for i in range(operations):
             prefix = f'operation-proof.{i}.'
             modes.append(report[prefix + 'mode'])
+            if scoped:
+                parts = report[prefix + 'case'].split('|')
+                require(len(parts) == 13 and (parts[0], parts[3]) in pending, 'Unreviewed workflow operation: ' + name)
+                route, action = parts[0], parts[3]
+                pending.remove((route, action))
+                scope = pins['owner.' + action].split('|')[0]
+                worker = route.startswith('POST ')
+                tables = pins['scope.' + scope].split(',')[:2 if worker else 1]
+                require(report[prefix + 'scope'] == scope == parts[4].split('@')[0]
+                        and parts[2] == modes[-1] == ('accept-worker' if worker else 'present')
+                        and [event.split('@')[0] for event in parts[6].split(',')] == pins['events.' + action].split(',')
+                        and report[prefix + 'target'] == parts[12] == '[' + ', '.join(sorted(tables)) + ']'
+                        and report[prefix + 'destination'] == ('HTTP:text/event-stream' if worker else 'HTTP:text/html'),
+                        'Mismatched workflow operation: ' + name)
             require(report[prefix + 'observed'] == report[prefix + 'expected'] != ''
                     and modes[-1] in ('accept-worker', 'present')
                     and all(report[prefix + field] == report[field] for field in
                             ('module', 'run', 'application', 'test-classpath', 'semantic-index', 'profile.id',
                              'profile.version', 'profile.sha256', 'profile.approval', 'profile.provenance')),
                     'Mismatched operation inputs or checkpoints: ' + name)
-        require(modes.count('accept-worker') == 2 and report['operation-proof.version'] == '2'
+        require(not pending and modes.count('accept-worker') == (3 if name == 'multi-workflow' else 2)
+                and report['operation-proof.version'] == '2'
                 and {key for key in report if key.endswith('.outcome')} ==
                 {f'operation-proof.{i}.outcome' for i in range(operations)}
                 and all(report[f'operation-proof.{i}.outcome'] == 'passed' for i in range(operations))
@@ -97,7 +125,7 @@ def evidence(directory, stage, record, build, invocation=None):
         # Do not retain Maven logs, POMs, raw test reports or arbitrary harness output.
         allowed = {'exit-code', 'cases.txt', 'result.properties', 'fixture.patch'}
         retained = {}
-        if name in ('baseline', 'remodelled', 'profile-upgrade', 'crm'):
+        if name in ('baseline', 'remodelled', 'profile-upgrade', 'greenfield', 'multi-workflow', 'crm'):
             folder, _ = review(name)
             for key in ('approval.properties', 'profile.properties'):
                 retained[key] = read_file(folder / key, MAX_METADATA)

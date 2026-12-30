@@ -18,6 +18,8 @@ final class WriteChecks {
     private final Map<String, Set<String>> pending = new HashMap<>();
     private final Map<Role, Set<String>> consumed = new HashMap<>();
     private final boolean workflowStorage;
+    private final Set<String> histories = new HashSet<>();
+    private final Map<String, Set<String>> projectorTargets = new HashMap<>();
 
     WriteChecks(OperationInventory inventory, Persistence persistence, Map<Method, Set<Role>> exclusive) {
         this.inventory = inventory;
@@ -29,7 +31,7 @@ final class WriteChecks {
     /** External review file, never discovered in Application resources. One line per exact reviewed effect:
      * v2|LEASE or OUTBOX_REFERENCE|binary.Class.method(JVM descriptor)|relation|class SHA-256|owner|expiry (UTC).
      * A changed class, additional call site, different target or different registration needs fresh review. */
-    void verify(Path classes, Path review) throws IOException {
+    void verify(Path classes, Path review, Properties report, List<ApplicationChecks.Action> actions) throws IOException {
         Set<String> declarations = new HashSet<>();
         if (review != null) {
             for (String line : Files.readAllLines(review)) {
@@ -55,6 +57,7 @@ final class WriteChecks {
                 }
             }
         }
+        if ("2".equals(report.getProperty("profile.schema"))) checkScopes(report, actions);
         for (Effect effect : persistence.effects.values()) {
             if (!effect.write()) continue;
             var call = effect.call();
@@ -83,8 +86,38 @@ final class WriteChecks {
                         + "; use Kernel execution and isolate the canonical mutation");
             }
         }
+        if (!histories.isEmpty()) {
+            for (String kind : List.of("saveCandidate", "discardCandidate")) {
+                var writers = consumed.entrySet().stream().filter(entry -> entry.getKey().kind().equals(kind)).toList();
+                if (writers.size() != 1 || !writers.get(0).getValue().equals(histories))
+                    inventory.violations.add("SK002: require one scoped " + kind + " per reviewed history");
+            }
+        }
         if (!declarations.isEmpty()) inventory.violations.add("SK006: stale or unsupported technical operation review; "
                 + "match each v2 declaration to one worker lease or bound reference-only outbox insert");
+    }
+
+    private void checkScopes(Properties report, List<ApplicationChecks.Action> actions) {
+        var scopes = new HashSet<String>();
+        var projections = new HashSet<String>();
+        for (var action : actions) {
+            String[] fields = report.getProperty("profile.scope." + action.projection(), "").split(",", -1);
+            if (fields.length < 4 || fields[0].equals(fields[1])) {
+                inventory.violations.add("SK007: missing or overlapping scope for " + action.projection());
+                continue;
+            }
+            if (scopes.add(action.projection()) && (!projections.add(fields[0]) || !histories.add(fields[1])))
+                inventory.violations.add("SK005: competing storage owners for " + action.projection());
+            var targets = Set.of(fields[0], fields[1]);
+            for (String event : action.events()) {
+                var previous = projectorTargets.putIfAbsent(event, targets);
+                if (previous != null && !previous.equals(targets))
+                    inventory.violations.add("SK005: ambiguous projector scope for " + event);
+            }
+        }
+        if (!Collections.disjoint(projections, histories) || !projection.equals(projections)
+                || pending.size() != 1 || !pending.values().iterator().next().equals(histories))
+            inventory.violations.add("SK005: reconcile every state and pending read with its reviewed workflow scope");
     }
 
     private Set<Role> roles(Effect effect) {
@@ -95,7 +128,8 @@ final class WriteChecks {
         if (effect.table().isEmpty()) return false;
         var used = consumed.computeIfAbsent(role, ignored -> new HashSet<>());
         boolean candidate = effect.scoped() && effect.intent()
-                && pending.getOrDefault(role.identity(), Set.of()).equals(Set.of(effect.table()));
+                && (histories.isEmpty() ? pending.getOrDefault(role.identity(), Set.of()).equals(Set.of(effect.table()))
+                        : histories.contains(effect.table()) && histories.equals(pending.get(role.identity())));
         return switch (role.kind()) {
             case "saveCandidate" -> candidate && effect.verb().equals("insert") && used.add(effect.table())
                     && counterpart(role, effect.table(), "discardCandidate", "delete");
@@ -105,6 +139,8 @@ final class WriteChecks {
                 // Without workflow storage only one concrete, exclusive projection statement can be inferred.
                 if (!workflowStorage && pending.isEmpty()) yield used.add("projection");
                 if (!effect.scoped() || !effect.verb().equals("update")) yield false;
+                if (!projectorTargets.isEmpty() && !projectorTargets.getOrDefault(role.identity(), Set.of()).contains(effect.table()))
+                    yield false;
                 if (projection.contains(effect.table())) yield used.add("projection");
                 yield effect.intent() && pending.values().stream().anyMatch(t -> t.contains(effect.table()))
                         && used.add("promotion");

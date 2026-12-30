@@ -47,6 +47,7 @@ public interface HttpRouteContract {
     ConfigurableApplicationContext application();
     JdbcTemplate owner();
     List<ActionType<?, ?, ?>> actions();
+    default List<ActionType<?, ?, ?>> actions(String route) { return actions(); }
     Scenario prepare(String route, ActionType<?, ?, ?> action);
     Runnable failAfterProjection(ActionType<?, ?, ?> action);
 
@@ -55,10 +56,11 @@ public interface HttpRouteContract {
         boolean enabled = Boolean.getBoolean("kernel.conformance");
         var before = enabled ? registrations() : new TreeMap<String, String>();
         var observed = new ArrayList<String>();
-        var actions = actions().stream().sorted(Comparator.comparing(ActionType::qualifiedName)).toList();
-        assertFalse(routes.isEmpty() || actions.isEmpty(), "SK009: supply HTTP operations");
+        assertFalse(routes.isEmpty() || actions().isEmpty(), "SK009: supply HTTP operations");
         var probe = new HttpOperationProof(this, owner(), application().getBean(Kernel.class));
         for (String route : routes) {
+            var actions = actions(route).stream().sorted(Comparator.comparing(ActionType::qualifiedName)).toList();
+            assertFalse(actions.isEmpty(), "SK009: route lacks applicable Actions");
             for (var action : enabled ? actions : List.of(actions.getFirst())) {
                 try {
                     observed.add(probe.exercise(route, action, prepare(route, action), enabled));

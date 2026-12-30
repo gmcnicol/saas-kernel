@@ -24,14 +24,19 @@ import org.springframework.jdbc.core.JdbcTemplate;
 /** The external review pins expectations. Only the runtime owns Kernel migrations. */
 final class StorageReview {
     private final Properties pins;
+    private final ConformanceProfile profile;
+    private final Map<String, StorageLifecycleContract.Scope> scopes = new java.util.TreeMap<>();
+
+    List<StorageLifecycleContract.Scope> scopes() { return List.copyOf(scopes.values()); }
 
     private StorageReview(String projection) {
-        pins = ContractListener.review().pins();
+        profile = ContractListener.review();
+        pins = profile.pins();
         var loader = StorageReview.class.getClassLoader();
         assertTrue(loader.getResource("META-INF/saas-kernel/storage-v1/" + projection + ".properties") == null
                         && loader.getResource("META-INF/saas-kernel/profile.properties") == null,
                 "SK007 ambiguous profile for " + projection + "; remove classpath reviews and use the pinned external pair");
-        assertTrue(projection.equals(pins.getProperty("projection")),
+        assertTrue(profile.scoped() || projection.equals(pins.getProperty("projection")),
                 "SK007 " + pins.getProperty("application") + " profile=" + pins.getProperty("profile")
                         + " expected=" + pins.getProperty("projection") + " observed=" + projection
                         + "; supply the review for this Semantic Index");
@@ -52,12 +57,7 @@ final class StorageReview {
         assertFalse(samples.isEmpty(), "SK005 missing Application input; exercise each bound Action");
         var projection = samples.getFirst().payload().actionType().projectionType();
         var review = new StorageReview(projection.qualifiedName());
-        var scope = app.scope();
-        String[] fields = review.pins.getProperty("scope").split(",");
-        assertTrue(scope.projection().equals(fields[0]) && scope.history().equals(fields[1])
-                        && scope.subject().equals(fields[2]) && scope.applied().equals(fields[3])
-                        && scope.additional().equals(Map.of(fields[4], StorageLifecycleContract.Access.valueOf(fields[5]))),
-                "SK007 changed lifecycle at public." + fields[0] + "; restore reviewed relations, keys and grants");
+        assertEquals(app.scope(), app.scope(samples.getFirst()), "SK007 primary storage scope does not match the first sample");
         var actions = app.bindings().actions();
         var index = new Properties();
         try (var in = Files.newInputStream(Path.of("target/classes/META-INF/saas-kernel/semantic-index.properties"))) {
@@ -69,38 +69,77 @@ final class StorageReview {
         index.stringPropertyNames().stream().filter(key -> key.startsWith("action."))
                 .forEach(key -> assertTrue(indexed.add(index.getProperty(key)),
                         "SK005 duplicate Semantic Index Action; regenerate the authoritative index"));
-        var reviewed = new HashSet<>(review.pins.stringPropertyNames());
+        review.reconcile(app, samples, actions, indexed);
+        return review;
+    }
+
+    private void reconcile(StorageLifecycleContract app, List<Sample> samples,
+            List<io.github.gmcnicol.kernel.application.ActionType<?, ?, ?>> actions, java.util.Set<String> indexed) {
+        var reviewed = new HashSet<>(pins.stringPropertyNames());
         reviewed.removeIf(key -> !key.contains("."));
         assertEquals(actions.size(), samples.size(), "SK005 require a lifecycle case per bound Action");
         for (var action : actions) {
             var matches = samples.stream().filter(s -> s.payload().actionType() == action).toList();
-            String location = "SK005 owner at " + action.qualifiedName() + "; prove each candidate component in one reviewed column";
-            assertTrue(action.projectionType() == projection && matches.size() == 1 && action.eventTypes().size() == 1, location);
-            assertTrue(reviewed.remove(action.qualifiedName()) && indexed.remove(String.join("|", action.qualifiedName(),
-                    projection.qualifiedName(), action.candidateType().qualifiedName(),
-                    action.eventTypes().getFirst().qualifiedName())), location);
+            String name = action.qualifiedName();
+            String projection = action.projectionType().qualifiedName();
+            String location = "SK005 owner at " + name + "; prove each candidate component in one reviewed column";
+            var events = action.eventTypes().stream().map(event -> event.qualifiedName()).toList();
+            assertTrue(matches.size() == 1 && app.bindings().projections().stream().anyMatch(p -> p == action.projectionType())
+                    && indexed.remove(String.join("|", name, projection, action.candidateType().qualifiedName(),
+                    String.join(",", events))), location);
             var sample = matches.getFirst();
-            assertEquals(review.pins.getProperty(action.qualifiedName()),
-                    String.join(",", sample.legacyKey(), sample.column(), sample.markerOwner()), location);
+            var scope = app.scope(sample);
+            var previous = scopes.putIfAbsent(projection, scope);
+            assertTrue((previous == null || previous.equals(scope))
+                    && scope.migrationChecksums().equals(app.scope().migrationChecksums()), location);
+            String[] fields = profile.scope(projection);
+            var extra = new java.util.HashMap<String, StorageLifecycleContract.Access>();
+            for (int i = 4; i < fields.length; i += 2)
+                assertNull(extra.put(fields[i], StorageLifecycleContract.Access.valueOf(fields[i + 1])), location);
+            assertTrue(scope.projection().equals(fields[0]) && scope.history().equals(fields[1])
+                            && scope.subject().equals(fields[2]) && scope.applied().equals(fields[3])
+                            && scope.additional().equals(extra),
+                    "SK007 changed lifecycle at public." + fields[0] + "; restore reviewed relations, keys and grants");
             var components = action.candidateType().javaType().getRecordComponents();
-            assertTrue(components != null && components.length == 1 && components[0].getName().equals(sample.legacyKey()), location);
-            try {
-                var value = components[0].getAccessor().invoke(sample.payload().value());
-                assertTrue(value != null && value.toString().equals(sample.value().toString()), location);
-            } catch (ReflectiveOperationException e) {
-                fail(location);
+            var owners = sample.components();
+            assertTrue(components != null && components.length == owners.size(), location);
+            var columns = new HashSet<String>();
+            for (int i = 0; i < components.length; i++) {
+                var owner = owners.get(i);
+                assertTrue(components[i].getName().equals(owner.name()) && owner.column().matches("[a-z][a-z0-9_]*")
+                        && columns.add(owner.column()) && !List.of("tenant_id", "intent_id", scope.subject(), scope.applied())
+                        .contains(owner.column()), location);
+                try {
+                    var value = components[i].getAccessor().invoke(sample.payload().value());
+                    assertTrue(value != null && value.toString().equals(owner.value().toString()), location);
+                } catch (ReflectiveOperationException e) {
+                    fail(location);
+                }
+            }
+            if (profile.scoped()) {
+                if (previous == null) assertTrue(reviewed.remove("scope." + projection), location);
+                assertTrue(reviewed.remove("owner." + name) && reviewed.remove("events." + name)
+                        && reviewed.remove("operations." + name), location);
+                String mapping = String.join(",", owners.stream().map(o -> o.name() + ":" + o.column()).toList());
+                assertEquals(projection + "|" + sample.markerOwner() + "|" + mapping, pins.getProperty("owner." + name), location);
+                profile.events(action);
+            } else {
+                assertTrue(scopes.size() == 1 && components.length == 1 && events.size() == 1 && reviewed.remove(name), location);
+                assertEquals(pins.getProperty(name), String.join(",", sample.legacyKey(), sample.column(), sample.markerOwner()), location);
             }
             assertTrue(sample.marker().length() >= 16 && (scope.projection().equals(sample.markerOwner())
-                    || sample.marker().equals(sample.value())), location);
+                    || scope.history().equals(sample.markerOwner()) && sample.marker().equals(sample.value())), location);
         }
         assertTrue(reviewed.isEmpty() && indexed.isEmpty(),
-                "SK005 incomplete Semantic Index coverage at " + projection.qualifiedName() + "; verify all reviewed Actions");
-        return review;
+                "SK005 incomplete Semantic Index coverage; verify all reviewed Actions and scopes");
     }
 
     List<String> predecessors() {
-        return List.of(pins.getProperty("predecessors").split(","));
+        String prior = pins.getProperty("predecessors");
+        return "none".equals(prior) ? List.of() : List.of(prior.split(","));
     }
+
+    boolean legacy() { return !profile.scoped(); }
 
     String legacySeed(String version) {
         var versions = List.of(pins.getProperty("migrations").split(","));

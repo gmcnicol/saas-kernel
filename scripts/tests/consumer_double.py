@@ -60,7 +60,12 @@ for name, (status, rule, tests) in CASES.items():
             fields['diagnostic'] = 'BUILD FAILURE' if scenario == 'generic' else detail
         else:
             fields.update({'verified-cases': 1, 'verified-case.0': 'WorkflowTest#passed', 'operation-proof.version': 2})
-            for i in range(6 if name == 'extra-proven' else 4):
+            pins = dict(line.split('=', 1) for line in (folder / 'profile.properties').read_text().splitlines()
+                        if line and not line.startswith('#'))
+            pairs = [(route, k.removeprefix('operations.')) for k, v in pins.items()
+                     if k.startswith('operations.') for route in v.split(',')]
+            fields['profile.predecessors'] = pins['predecessors']
+            for i in range(len(pairs) or (6 if name == 'extra-proven' else 4)):
                 prefix = f'operation-proof.{i}.'
                 for key in ('module', 'run', 'application', 'test-classpath', 'semantic-index', 'profile.id',
                             'profile.version', 'profile.sha256', 'profile.approval', 'profile.provenance'):
@@ -69,6 +74,23 @@ for name, (status, rule, tests) in CASES.items():
                 fields[prefix + 'expected'] = 'anonymous'
                 fields[prefix + 'observed'] = '' if scenario == 'missing-checkpoint' else 'anonymous'
                 fields[prefix + 'case'] = f'operation-{i}'
+                if pairs:
+                    route, action = pairs[i]
+                    scope = pins['owner.' + action].split('|')[0]
+                    worker = route.startswith('POST ')
+                    tables = pins['scope.' + scope].split(',')[:2 if worker else 1]
+                    fields[prefix + 'target'] = target = '[' + ', '.join(sorted(tables)) + ']'
+                    fields[prefix + 'scope'] = 'wrong' if scenario == 'wrong-scope' else scope
+                    fields[prefix + 'mode'] = mode = 'accept-worker' if worker else 'present'
+                    fields[prefix + 'destination'] = 'HTTP:text/event-stream' if worker else 'HTTP:text/html'
+                    events = pins['events.' + action].split(',')
+                    if scenario != 'missing-exact':
+                        fields['caller-proof.' + action] = (scope + '|' + ','.join(events)
+                                + '|caller-exact|transaction,actor,rollback,commit,receipts,replay,conflict,erasure')
+                    if scenario == 'wrong-event-order':
+                        events.reverse()
+                    fields[prefix + 'case'] = '|'.join([route, 'handler', mode, action, scope, 'input',
+                                                        ','.join(events), 'policy', 'callback', 'projector', 'pack', 'bundle', target])
                 fields[f'operation-proof.{i}.outcome'] = 'unverified' if scenario == 'partial-operation' else 'passed'
         data = ''.join(f'{k}={v}\n' for k, v in fields.items()).replace(':', r'\:').encode()
         (directory / 'result.properties').write_bytes(data)

@@ -79,10 +79,15 @@ final class StorageSchema {
         return facts;
     }
 
-    static void verifyClean(JdbcTemplate kernelOnly, JdbcTemplate clean, StorageLifecycleContract.Scope scope) {
+    static void verifyClean(JdbcTemplate kernelOnly, JdbcTemplate clean, List<StorageLifecycleContract.Scope> scopes) {
         var facts = observe(kernelOnly);
         String owner = kernelOnly.queryForObject("SELECT current_user", String.class);
         table(facts, owner, "flyway_application_schema_history", false, "", "");
+        for (var scope : scopes) addScope(facts, owner, scope);
+        verifyReplay(kernelOnly, clean, facts);
+    }
+
+    private static void addScope(Map<String, String> facts, String owner, StorageLifecycleContract.Scope scope) {
         table(facts, owner, scope.projection(), true, "SELECT", "SELECT INSERT UPDATE");
         table(facts, owner, scope.history(), true, "SELECT INSERT", "SELECT UPDATE DELETE");
         scope.additional().forEach((name, role) -> {
@@ -94,6 +99,9 @@ final class StorageSchema {
         String keys = "(tenant_id, " + scope.subject() + ")";
         facts.put("constraint public." + scope.history() + " " + scope.history() + "_tenant_id_" + scope.subject() + "_fkey",
                 "FOREIGN KEY " + keys + " REFERENCES " + scope.projection() + keys + " ON DELETE CASCADE");
+    }
+
+    private static void verifyReplay(JdbcTemplate kernelOnly, JdbcTemplate clean, Map<String, String> facts) {
         // Replay only after byte verification. Derive column, index and local constraint shape
         // independently of the running Application; grants, policies and cascade still require explicit roles.
         StorageUpgrade.application(kernelOnly, "latest");

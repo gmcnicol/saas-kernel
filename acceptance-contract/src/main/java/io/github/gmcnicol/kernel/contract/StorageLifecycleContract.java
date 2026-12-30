@@ -2,7 +2,11 @@ package io.github.gmcnicol.kernel.contract;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+import io.github.gmcnicol.kernel.application.ExactIntentCompletion;
+import io.github.gmcnicol.kernel.application.IntentConflictException;
+import io.github.gmcnicol.kernel.application.IntentRejectedException;
 import io.github.gmcnicol.kernel.application.IntentStatus;
+import io.github.gmcnicol.kernel.application.Principal;
 import io.github.gmcnicol.kernel.application.Kernel;
 import io.github.gmcnicol.kernel.application.TypedCandidatePayload;
 import io.github.gmcnicol.kernel.semanticpack.SemanticBindings;
@@ -22,11 +26,35 @@ public interface StorageLifecycleContract {
     enum Access { PRIVATE, WORKER_INSERT }
     record Scope(String projection, String history, String subject, String applied,
                  Map<String, Access> additional, List<Integer> migrationChecksums) {}
+    record Component(String name, String column, Object value) {}
     // For low-cardinality inputs (e.g. a boolean), track a unique projection value as well.
     record Sample(TypedCandidatePayload<?> payload, String column, Object value, String legacyKey,
-                  String marker, String markerOwner) {}
+                  String marker, String markerOwner, List<Component> additional) {
+        public Sample(TypedCandidatePayload<?> payload, String column, Object value, String legacyKey,
+                      String marker, String markerOwner) {
+            this(payload, column, value, legacyKey, marker, markerOwner, List.of());
+        }
+        List<Component> components() {
+            var all = new java.util.ArrayList<Component>();
+            all.add(new Component(legacyKey, column, value));
+            all.addAll(additional);
+            return all;
+        }
+        String columns() {
+            return String.join(", ", components().stream().map(Component::column).toList());
+        }
+        boolean matches(java.sql.ResultSet row) throws java.sql.SQLException {
+            for (var field : components()) if (!field.value().equals(row.getObject(field.column()))) return false;
+            return true;
+        }
+    }
+
+    default ExactIntentExecutionContract.CallerTransactions storageTransactions() {
+        throw new AssertionError("SK009: supply the Application transaction manager for schema 2");
+    }
 
     Scope scope();
+    default Scope scope(Sample sample) { return scope(); }
     Class<?> application();
     List<HttpRouteContract.Registration> storageRoutes();
     List<Sample> samples();
@@ -44,13 +72,18 @@ public interface StorageLifecycleContract {
         review.migrations(clean, scope().migrationChecksums());
         isolated(reference -> {
             StorageUpgrade.kernel(reference, "5");
-            StorageSchema.verifyClean(reference, clean, scope());
+            StorageSchema.verifyClean(reference, clean, review.scopes());
         });
         var schema = StorageSchema.observe(clean);
         var required = review.predecessors();
         var completed = new HashSet<String>();
         for (var version : required) isolated(db -> {
             StorageUpgrade.kernel(db, "5");
+            if (!review.legacy()) {
+                greenfieldUpgrade(db, review, version, schema);
+                completed.add(version);
+                return;
+            }
             String seedVersion = review.legacySeed(version);
             StorageUpgrade.application(db, seedVersion);
             // Before projected storage exists no live subject can own a recovered record.
@@ -84,9 +117,9 @@ public interface StorageLifecycleContract {
                 StorageUpgrade.references(db, intents.get(i), sample, tenant, version);
                 history(db, sample, tenant, intents.get(i), live ? Boolean.TRUE : null);
                 if (live) {
-                    var owners = new StorageOwnership(db, scope(), sample, tenant);
+                    var owners = new StorageOwnership(db, scope(), sample, tenant, review.scopes());
                     owners.verify(db, true, true);
-                    erase(db, tenant, "prior");
+                    erase(db, sample, tenant, "prior");
                     history(db, sample, tenant, intents.get(i), null);
                     owners.verify(db, false, false);
                     StorageUpgrade.references(db, intents.get(i), sample, tenant, version);
@@ -113,11 +146,90 @@ public interface StorageLifecycleContract {
         StorageSchema.requireUpgrades(required, completed);
     }
 
+    private void greenfieldUpgrade(JdbcTemplate db, StorageReview review, String version, Map<String, String> schema) {
+        StorageUpgrade.application(db, version);
+        StorageUpgrade.kernel(db, "latest");
+        var existing = new java.util.HashMap<String, String>();
+        for (var sample : samples()) {
+            String table = scope(sample).projection();
+            if (existing.containsKey(table) || !db.queryForObject("SELECT to_regclass(?) IS NOT NULL", Boolean.class, table))
+                continue;
+            seed(db, sample, "previous", "prior");
+            existing.put(table, db.queryForObject("SELECT to_jsonb(t)::text FROM " + table + " t WHERE tenant_id='previous'", String.class));
+        }
+        assertFalse(existing.isEmpty(), "SK007 no populated predecessor scope at V" + version);
+        StorageUpgrade.application(db, "latest");
+        review.migrations(db, scope().migrationChecksums());
+        StorageSchema.verify(schema, StorageSchema.observe(db));
+        existing.forEach((table, row) -> assertTrue(row.equals(db.queryForObject(
+                "SELECT to_jsonb(t)::text FROM " + table + " t WHERE tenant_id='previous'", String.class)),
+                "SK007 changed predecessor projection at public." + table));
+        StorageUpgrade.restart(db, this, application -> {
+            review.storageOnly(application.storageRoutes());
+            application.exercise(db, false);
+            application.exercise(db, true);
+            StorageSchema.verify(schema, StorageSchema.observe(db));
+        });
+    }
+
     @Test
     default void promotesPendingInputAndRetainsOnlyReferencesAfterErasure() {
         var db = database();
         exercise(db, false);
-        sharedHistory(db);
+        for (var sample : samples()) sharedHistory(db, sample);
+        if (ContractListener.review().scoped()) {
+            var samples = samples();
+            var review = StorageReview.reviewed(this, samples);
+            var exact = new java.util.TreeMap<String, String>();
+            for (var sample : samples) {
+                var action = sample.payload().actionType();
+                exact.put(action.qualifiedName(), exactExecution(db, review, sample));
+            }
+            ContractListener.observedOperations(exact.toString());
+        }
+    }
+
+    private String exactExecution(JdbcTemplate db, StorageReview review, Sample sample) {
+        String tenant = UUID.randomUUID().toString(), subject = UUID.randomUUID().toString();
+        var scope = scope(sample);
+        seed(db, sample, tenant, subject);
+        var owners = new StorageOwnership(db, scope, sample, tenant, review.scopes());
+        UUID offer = offer(sample, tenant, subject);
+        var actor = db.queryForObject("SELECT principal_type, principal_id FROM kernel.typed_action_offer WHERE tenant_id=? AND id=?",
+                (row, n) -> new Principal(row.getString(1), row.getString(2)), tenant, offer);
+        var tx = storageTransactions();
+        UUID id = UUID.randomUUID();
+        Instant at = Instant.now();
+        var action = sample.payload().actionType();
+        var events = ContractListener.review().events(action);
+        var before = new OperationState(db);
+        java.util.function.Supplier<ExactIntentCompletion> execute = () ->
+                kernel().execute(tenant, actor, offer, id, sample.payload(), at);
+        assertThrows(IllegalStateException.class, execute::get);
+        assertThrows(IntentRejectedException.class, () -> tx.commit(() -> kernel().execute(tenant,
+                new Principal(actor.type(), actor.id() + "-other"), offer, id, sample.payload(), at)));
+        before.expect(Map.of());
+        tx.rollback(() -> assertEquals(ExactIntentCompletion.COMPLETED, execute.get()));
+        before.expect(Map.of());
+        assertEquals(ExactIntentCompletion.COMPLETED, tx.commit(execute));
+        before.expect(Map.of("kernel.typed_intent", 1, "kernel.typed_intent_audit", 3,
+                "kernel.typed_event", events.size(), "kernel.typed_projected_state", events.size(),
+                "public." + scope.history(), 1), "public." + scope.projection());
+        history(db, sample, tenant, id, true);
+        owners.verify(db, true, true);
+        assertEquals(1L + events.size(), db.queryForObject("SELECT state_version FROM " + scope.projection()
+                + " WHERE tenant_id=? AND " + scope.subject() + "=?", Long.class, tenant, subject));
+        StorageUpgrade.references(db, id, sample, tenant, "caller commit", subject);
+        var committed = new OperationState(db);
+        assertEquals(ExactIntentCompletion.ALREADY_SUCCEEDED, tx.commit(execute));
+        assertThrows(IntentConflictException.class, () -> tx.commit(() ->
+                kernel().execute(tenant, actor, offer, id, sample.payload(), at.plusSeconds(1))));
+        committed.expect(Map.of());
+        erase(db, sample, tenant, subject);
+        owners.verify(db, false, false);
+        StorageUpgrade.references(db, id, sample, tenant, "caller erasure", subject);
+        return action.projectionType().qualifiedName() + "|" + String.join(",", events)
+                + "|caller-exact|transaction,actor,rollback,commit,receipts,replay,conflict,erasure";
     }
 
     @Test
@@ -131,13 +243,14 @@ public interface StorageLifecycleContract {
     }
 
     private void exercise(JdbcTemplate db, boolean stale) {
-        var scope = scope();
         var samples = samples();
-        StorageReview.reviewed(this, samples);
+        var review = StorageReview.reviewed(this, samples);
         for (var sample : samples) {
+            var scope = scope(sample);
+            var expected = ContractListener.review().events(sample.payload().actionType());
             String tenant = UUID.randomUUID().toString(), subject = UUID.randomUUID().toString();
             seed(db, sample, tenant, subject);
-            var owners = new StorageOwnership(db, scope, sample, tenant);
+            var owners = new StorageOwnership(db, scope, sample, tenant, review.scopes());
             UUID offer = offer(sample, tenant, subject);
             UUID id = UUID.randomUUID();
             assertEquals(IntentStatus.PENDING, kernel().accept(offer, id, sample.payload()).status());
@@ -148,7 +261,7 @@ public interface StorageLifecycleContract {
             var result = kernel().processNext(Instant.now()).orElseThrow();
             assertEquals(id, result.id());
             assertEquals(stale ? IntentStatus.STALE : IntentStatus.SUCCEEDED, result.status());
-            assertEquals(2L, db.queryForObject("SELECT state_version FROM " + scope.projection()
+            assertEquals(stale ? 2L : 1L + expected.size(), db.queryForObject("SELECT state_version FROM " + scope.projection()
                     + " WHERE tenant_id = ? AND " + scope.subject() + " = ?", Long.class, tenant, subject),
                     "SK007 Projected State at " + scope.projection());
             assertEquals(result.status(), kernel().accept(offer, id, sample.payload()).status(),
@@ -156,24 +269,23 @@ public interface StorageLifecycleContract {
             history(db, sample, tenant, id, stale ? null : Boolean.TRUE);
             owners.verify(db, true, !stale);
             var receipts = kernel().findIntentEvents(tenant, id);
-            erase(db, tenant, subject);
+            erase(db, sample, tenant, subject);
             assertEquals(result.status(), kernel().accept(offer, id, sample.payload()).status(),
                     "SK005 replay after erasure at kernel.typed_intent; never resurrect discarded input");
             history(db, sample, tenant, id, null);
             owners.verify(db, false, false);
             var events = kernel().findIntentEvents(tenant, id);
-            assertTrue(receipts.equals(events) && events.size() == (stale ? 0 : 1),
+            assertTrue(receipts.equals(events) && events.size() == (stale ? 0 : expected.size()),
                     "SK005 reference-only Execution Receipt at kernel.typed_event; preserve references after erasure");
             if (!stale) {
-                assertEquals(sample.payload().actionType().eventTypes().getFirst().qualifiedName(), events.getFirst().eventType());
+                assertEquals(expected, events.stream().map(event -> event.eventType()).toList());
                 StorageUpgrade.references(db, id, sample, tenant, "erasure", subject);
             }
         }
     }
 
     // Two subjects in the same tenant, plus the same subject key under another tenant.
-    private void sharedHistory(JdbcTemplate db) {
-        var sample = samples().getFirst();
+    private void sharedHistory(JdbcTemplate db, Sample sample) {
         String tenant = UUID.randomUUID().toString(), other = UUID.randomUUID().toString();
         var tenants = List.of(tenant, tenant, other);
         String first = UUID.randomUUID().toString();
@@ -189,7 +301,7 @@ public interface StorageLifecycleContract {
         var remaining = new java.util.ArrayList<>(ids.subList(0, 2));
         appliedRows(db, tenant, sample, remaining);
         for (int i = 0; i < tenants.size(); i++) {
-            erase(db, tenants.get(i), subjects.get(i));
+            erase(db, sample, tenants.get(i), subjects.get(i));
             remaining.remove(ids.get(i));
             appliedRows(db, tenant, sample, remaining);
             appliedRows(db, other, sample, i < 2 ? List.of(ids.getLast()) : List.of());
@@ -201,48 +313,48 @@ public interface StorageLifecycleContract {
         new TransactionTemplate(new DataSourceTransactionManager(db.getDataSource())).executeWithoutResult(tx -> {
             db.execute("SET LOCAL ROLE kernel_runtime");
             db.queryForObject("SELECT set_config('kernel.tenant_id', ?, true)", String.class, tenant);
-            var actual = db.query("SELECT tenant_id, intent_id, " + sample.column() + ", " + scope().applied()
-                            + " FROM " + scope().history(),
-                    (row, n) -> tenant.equals(row.getString(1)) && sample.value().equals(row.getObject(3))
-                            && row.getBoolean(4) ? row.getObject(2) : null);
+            var actual = db.query("SELECT tenant_id, intent_id, " + sample.columns() + ", " + scope(sample).applied()
+                            + " FROM " + scope(sample).history(),
+                    (row, n) -> tenant.equals(row.getString(1)) && sample.matches(row)
+                            && row.getBoolean(sample.components().size() + 3) ? row.getObject(2) : null);
             assertTrue(actual.size() == ids.size() && actual.containsAll(ids),
-                    "SK007 incomplete or residual history at public." + scope().history() + "; isolate tenants and erase only the selected subject");
+                    "SK007 incomplete or residual history at public." + scope(sample).history() + "; isolate tenants and erase only the selected subject");
         });
     }
 
-    private void erase(JdbcTemplate db, String tenant, String subject) {
-        assertEquals(1, db.update("DELETE FROM " + scope().projection() + " WHERE tenant_id = ? AND "
-                + scope().subject() + " = ?", tenant, subject),
-                "SK007 erasure at public." + scope().projection() + "; delete only the selected subject");
+    private void erase(JdbcTemplate db, Sample sample, String tenant, String subject) {
+        assertEquals(1, db.update("DELETE FROM " + scope(sample).projection() + " WHERE tenant_id = ? AND "
+                + scope(sample).subject() + " = ?", tenant, subject),
+                "SK007 erasure at public." + scope(sample).projection() + "; delete only the selected subject");
     }
 
     // Storage-level proof only. Never include a value in diagnostics.
     private void history(JdbcTemplate db, Sample sample, String tenant, UUID id, Boolean applied) {
-        String table = scope().history();
-        var rows = db.query("SELECT " + sample.column() + ", " + scope().applied() + ", intent_id FROM " + table
+        String table = scope(sample).history();
+        var rows = db.query("SELECT " + sample.columns() + ", " + scope(sample).applied() + ", intent_id FROM " + table
                         + " WHERE tenant_id = ?",
-                (row, n) -> applied != null && sample.value().equals(row.getObject(1))
-                        && applied.equals(row.getObject(2)) && id.equals(row.getObject(3)), tenant);
+                (row, n) -> applied != null && sample.matches(row)
+                        && applied.equals(row.getObject(sample.components().size() + 1)) && id.equals(row.getObject("intent_id")), tenant);
         assertEquals(applied == null ? List.of() : List.of(true), rows,
                 "SK005 pending/applied ownership at public." + table + "." + sample.column() + "; retain one row per Intent");
         extract(db, sample, tenant, id, applied);
     }
 
     private void extract(JdbcTemplate db, Sample sample, String tenant, UUID id, Boolean applied) {
-        String table = scope().history();
+        String table = scope(sample).history();
         new TransactionTemplate(new DataSourceTransactionManager(db.getDataSource())).executeWithoutResult(tx -> {
             db.execute("SET LOCAL ROLE kernel_runtime");
             db.queryForObject("SELECT set_config('kernel.tenant_id', ?, true)", String.class, tenant);
             // No WHERE tenant_id: independently exercise RLS, including a real other-tenant canary.
-            var extract = db.query("SELECT tenant_id, intent_id, " + sample.column() + " FROM " + table
-                            + " WHERE (" + scope().applied() + ") LIMIT 2",
+            var extract = db.query("SELECT tenant_id, intent_id, " + sample.columns() + " FROM " + table
+                            + " WHERE (" + scope(sample).applied() + ") LIMIT 2",
                     (row, n) -> tenant.equals(row.getString(1)) && id.equals(row.getObject(2))
-                            && sample.value().equals(row.getObject(3)));
+                            && sample.matches(row));
             assertEquals(Boolean.TRUE.equals(applied) ? List.of(true) : List.of(), extract,
                     "SK007 applied history extract at public." + table + "; enforce tenant isolation and omit pending input");
             for (String role : List.of("kernel_runtime", "kernel_worker")) {
                 db.execute("SET LOCAL ROLE " + role);
-                for (String relation : List.of(table, scope().projection())) {
+                for (String relation : List.of(table, scope(sample).projection())) {
                     assertFalse(db.queryForObject("SELECT EXISTS(SELECT FROM " + relation
                                     + " WHERE tenant_id IS DISTINCT FROM ?)", Boolean.class, tenant),
                             "SK007 tenant leak at public." + relation + " for " + role + "; enforce RLS for all rows");
@@ -257,7 +369,7 @@ public interface StorageLifecycleContract {
         var sample = samples().getFirst();
         String tenant = UUID.randomUUID().toString();
         seed(db, sample, tenant, "subject");
-        var owners = new StorageOwnership(db, scope(), sample, tenant);
+        var owners = new StorageOwnership(db, scope(), sample, tenant, StorageReview.reviewed(this, samples()).scopes());
         var intent = kernel().accept(offer(sample, tenant, "subject"), UUID.randomUUID(), sample.payload());
         assertEquals(intent.id(), kernel().processNext(Instant.now()).orElseThrow().id());
         owners.verify(db, true, true);
@@ -303,7 +415,7 @@ public interface StorageLifecycleContract {
         var sample = samples().getFirst();
         String tenant = UUID.randomUUID().toString();
         seed(db, sample, tenant, "subject");
-        var owners = new StorageOwnership(db, scope(), sample, tenant);
+        var owners = new StorageOwnership(db, scope(), sample, tenant, StorageReview.reviewed(this, samples()).scopes());
         UUID id = UUID.randomUUID();
         kernel().accept(offer(sample, tenant, "subject"), id, sample.payload());
         assertEquals(id, kernel().processNext(Instant.now()).orElseThrow().id());
@@ -322,10 +434,10 @@ public interface StorageLifecycleContract {
             db.execute("CREATE TABLE hidden_copy AS SELECT encode(convert_to(" + sample.column()
                     + "::text, 'UTF8'), 'base64') AS encoded FROM " + scope().history());
             rejects("SK005", "public.hidden_copy.encoded", () -> owners.verify(db, true, true));
-            erase(db, tenant, "subject");
+            erase(db, sample, tenant, "subject");
             rejects("SK005", "public.hidden_copy.encoded", () -> owners.verify(db, false, false));
         });
-        erase(db, tenant, "subject");
+        erase(db, sample, tenant, "subject");
         owners.verify(db, false, false);
     }
 
@@ -334,8 +446,10 @@ public interface StorageLifecycleContract {
         var review = StorageReview.reviewed(this, samples());
         var required = review.predecessors();
         var partial = new HashSet<>(required);
-        partial.remove(required.getLast());
-        rejects("SK007", "V" + required.getLast(), () -> StorageSchema.requireUpgrades(required, partial));
+        if (!required.isEmpty()) {
+            partial.remove(required.getLast());
+            rejects("SK007", "V" + required.getLast(), () -> StorageSchema.requireUpgrades(required, partial));
+        }
         partial.add("0");
         rejects("SK007", "unsupported predecessor Application V0", () -> StorageSchema.requireUpgrades(required, partial));
         var checksums = new java.util.ArrayList<>(scope().migrationChecksums());

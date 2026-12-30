@@ -17,11 +17,16 @@ def replace(path, before, after):
 
 def evidence_diff(base, app, output):
     with output.open('w') as patch:
+        for original in sorted((base / 'src/main/resources/db/application/migration').glob('*.sql')):
+            relative = original.relative_to(base)
+            if not (app / relative).exists():
+                patch.writelines(unified_diff(original.read_text().splitlines(True), [],
+                                              'a/' + app.name + '/' + str(relative), '/dev/null'))
         for path in sorted(app.parent.rglob('*')):
             if not path.is_file() or '.mvn' in path.parts or 'target' in path.parts:
                 continue
             previous = base / path.relative_to(app) if path.is_relative_to(app) else None
-            if path.suffix not in ('.java', '.sql', '.xml', '.py', '.taxi'):
+            if path.suffix not in ('.java', '.sql', '.xml', '.py', '.taxi', '.cedar'):
                 continue
             old = previous.read_text() if previous and previous.is_file() else ''
             current = path.read_text()
@@ -92,7 +97,115 @@ public final class ActionHelper {{
 ''')
 
 
+def workflows(app, shipping):
+    """Disposable greenfield consumer. Only the second version adds a shipping workflow."""
+    fixtures = Path(__file__).with_name('conformance')
+    resources = app / 'src/main/resources'
+    migrations = resources / 'db/application/migration'
+    storage = app / TEST / 'StorageLifecycleTests.java'
+    http = app / TEST / 'ApplicationBootTests.java'
+    for path in migrations.glob('V*.sql'):
+        path.unlink()
+    shutil.copyfile(fixtures / 'V1__filing.sql', migrations / 'V1__filing.sql')
+    replace(storage, '15843507, 373994361, 1011613812, 1887364429',
+            '-1206339549, 1736697747' if shipping else '-1206339549')
+    replace(storage, 'public Scope scope() {', '''@Autowired org.springframework.transaction.PlatformTransactionManager transactions;
+    public io.github.gmcnicol.kernel.contract.ExactIntentExecutionContract.CallerTransactions storageTransactions() {
+        return io.github.gmcnicol.kernel.contract.ExactIntentExecutionContract.springTransactions(transactions);
+    }
+
+    public Scope scope() {''')
+    if not shipping:
+        replace(http, "from flyway_application_schema_history where version = '2'",
+                "from flyway_application_schema_history where script = 'V1__filing.sql'")
+        return
+    shutil.copyfile(fixtures / 'V2__parcel.sql', migrations / 'V2__parcel.sql')
+    with (resources / 'semantic-pack/schema.taxi').open('a') as schema:
+        schema.write((fixtures / 'parcel.taxi').read_text())
+    with (resources / 'authorisation/schema.cedar').open('a') as schema:
+        schema.write("""
+entity ParcelId = { packed: Bool };
+action "typed/v1/io.github.gmcnicol.ledgerling.ParcelProjection.packed" appliesTo {
+    principal: [Staff, Client], resource: [ParcelId]
+};
+action "typed/v1/io.github.gmcnicol.ledgerling.ShippingActions.ship" appliesTo {
+    principal: [Staff, Client], resource: [ParcelId]
+};
+""")
+    configuration = app / JAVA / 'TypedLedgerlingSemanticConfiguration.java'
+    for path, fragment in ((configuration, 'parcel-configuration'), (http, 'parcel-http')):
+        replace(path, 'import io.github.gmcnicol.ledgerling.bindings.io.github.gmcnicol.ledgerling.FilingProjection;',
+                'import io.github.gmcnicol.ledgerling.bindings.io.github.gmcnicol.ledgerling.*;')
+        replace(path, '\n}\n', (fixtures / (fragment + '.java.inc')).read_text() + '}\n')
+
+    data = app / JAVA / 'LedgerlingWorkflowData.java'
+    replace(data, 'if (type != FilingProjection.TYPE)', '''if (type == ParcelProjection.TYPE)
+            return jdbc.query("SELECT * FROM parcel WHERE tenant_id=? AND parcel_id=?",
+                    (row, n) -> new TypedProjectedState<>(tenant, subject, row.getLong("state_version"), type,
+                            type.javaType().cast(new ParcelProjection(new ParcelId(subject.externalId()),
+                                    row.getBoolean("packed"), row.getBoolean("sent")))), tenant, subject.externalId())
+                    .stream().findFirst();
+        if (type != FilingProjection.TYPE)''')
+    replace(data, 'String receivedAt = null;', '''if (payload.actionType() == ShippingActions.SHIP) {
+            var input = ShipParcel.class.cast(payload.value());
+            jdbc.update("INSERT INTO shipment(tenant_id, intent_id, parcel_id, tracking_code, express) VALUES (?,?,?,?,?)",
+                    tenant, intent, subject.id(), input.trackingCode(), input.express());
+            return;
+        }
+        String receivedAt = null;''')
+    replace(data, 'return jdbc.queryForObject("""', '''if (action == ShippingActions.SHIP)
+            return jdbc.queryForObject("SELECT tracking_code, express FROM shipment WHERE tenant_id=? AND intent_id=? AND NOT applied",
+                    (row, n) -> action.candidateType().javaType().cast(new ShipParcel(row.getString(1), row.getBoolean(2))),
+                    tenant, intent);
+        return jdbc.queryForObject("""''')
+    replace(data, 'jdbc.update("DELETE FROM ledger_filing_change', '''jdbc.update("DELETE FROM shipment WHERE tenant_id=? AND intent_id=? AND NOT applied", tenant, intent);
+        jdbc.update("DELETE FROM ledger_filing_change''')
+    replace(http, 'var projector = action == LedgerlingActions.', '''var projector = action == ShippingActions.SHIP ? shipProjector
+                : action == LedgerlingActions.''')
+    replace(http, 'public Scenario prepare(String route, ActionType<?, ?, ?> action) {',
+            '''public Scenario prepare(String route, ActionType<?, ?, ?> action) {
+        if (action == ShippingActions.SHIP) return shipping(route);''')
+    replace(storage, 'public List<Sample> samples() {', '''public Scope scope(Sample sample) {
+        return sample.payload().actionType() == ShippingActions.SHIP
+                ? new Scope("parcel", "shipment", "parcel_id", "applied", scope().additional(), scope().migrationChecksums())
+                : scope();
+    }
+
+    public List<Sample> samples() {
+        String code = UUID.randomUUID().toString();''')
+    replace(storage, 'scope().projection()));', '''scope().projection()),
+                new Sample(ShippingActions.SHIP.candidate(new ShipParcel(code, true)), "tracking_code", code,
+                        "trackingCode", code, "shipment", List.of(new Component("express", "express", true))));''')
+    replace(storage, 'boolean outstanding =', '''if (sample.payload().actionType() == ShippingActions.SHIP) {
+            db.update("INSERT INTO parcel(tenant_id, parcel_id) VALUES (?, ?)", tenant, subject);
+            return;
+        }
+        boolean outstanding =''')
+    replace(storage, 'var filing = filings.projection', '''if (sample.payload().actionType() == ShippingActions.SHIP) {
+            var key = new ParcelId(subject);
+            var snapshot = kernel.evaluate(new TypedProjectedState<>(tenant, new TypedSubject<>(ParcelId.TYPE, key),
+                    1, ParcelProjection.TYPE, new ParcelProjection(key, false, false)), Instant.now());
+            return kernel.authorise(tenant, snapshot.id(), new Principal("Staff", "storage"), Instant.now(),
+                    ParcelProjection.TYPE).actionOffers().getFirst().id();
+        }
+        var filing = filings.projection''')
+
+
 def mutate(app, name):
+    if name in ('greenfield', 'multi-workflow', 'multi-unproved', 'multi-cross-scope', 'profile-before-parcel'):
+        workflows(app, name != 'greenfield')
+        if name == 'multi-cross-scope':
+            replace(app / JAVA / 'TypedLedgerlingSemanticConfiguration.java',
+                    'return ShippingActions.SHIP.bindProjector(ParcelPacked.TYPE, transition -> {',
+                    '''return ShippingActions.SHIP.bindProjector(ParcelPacked.TYPE, transition -> {
+            if (transition.tenantId().equals("other-case"))
+                jdbc.update("UPDATE ledger_filing_change SET applied=true WHERE tenant_id=? AND intent_id=?",
+                        transition.tenantId(), transition.intentId());''')
+        if name == 'multi-unproved':
+            replace(app / TEST / 'ApplicationBootTests.java',
+                    'LedgerlingActions.START_PREPARATION, ShippingActions.SHIP);',
+                    'LedgerlingActions.START_PREPARATION);')
+        return
     controller = app / JAVA / 'LedgerlingPresentationController.java'
     if name in ('direct-projector', 'eligibility', 'unresolved'):
         method = {
@@ -131,7 +244,7 @@ public class OwnershipProbe {
             var sample = app.samples().getFirst();
             String tenant = java.util.UUID.randomUUID().toString();
             app.seed(db, sample, tenant, java.util.UUID.randomUUID().toString());
-            var owners = new StorageOwnership(db, app.scope(), sample, tenant);
+            var owners = new StorageOwnership(db, app.scope(), sample, tenant, java.util.List.of(app.scope()));
             db.execute("CREATE TABLE parallel_copy (encoded text)");
             db.update("INSERT INTO parallel_copy SELECT reverse(request_id) FROM ledger_filing_projection WHERE tenant_id = ?", tenant);
             owners.verify(db, true, false);

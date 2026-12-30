@@ -46,7 +46,8 @@ record ConformanceProfile(Properties pins, String binding) {
                 if (!a.getProperty(key).matches("[A-Za-z0-9._:-]{1,200}")) throw new IllegalArgumentException();
             }
             context = a.getProperty("application") + " profile=" + a.getProperty("profile") + " approval=" + pin;
-            match(context + " schema", "1", a.getProperty("schema"));
+            boolean scoped = "2".equals(a.getProperty("schema"));
+            if (!scoped) match(context + " schema", "1", a.getProperty("schema"));
             match(context + " purpose", purpose, a.getProperty("purpose"));
             match(context + " rules", "SK001-SK009/0.4.0", a.getProperty("rules"));
             if (!a.getProperty("version").matches("1\\.(0|[1-9][0-9]*)")) throw invalid(context, "version 1.x", "unsupported");
@@ -65,13 +66,36 @@ record ConformanceProfile(Properties pins, String binding) {
             match(context, "storage-only", p.getProperty("erasure"));
             match(context, "not-qualified", p.getProperty("downstream"));
             match(context, "none", p.getProperty("exceptions"));
-            if (!p.stringPropertyNames().containsAll(FIELDS) || !p.getProperty("index").matches("[0-9a-f]{64}")
-                    || !p.getProperty("policy").matches("[0-9a-f]{64}") || p.getProperty("scope").split(",").length != 6)
+            var fields = new HashSet<>(FIELDS);
+            if (scoped) fields.removeAll(List.of("scope", "projection"));
+            if (!p.stringPropertyNames().containsAll(fields) || !p.getProperty("index").matches("[0-9a-f]{64}")
+                    || !p.getProperty("policy").matches("[0-9a-f]{64}") || !scoped && p.getProperty("scope").split(",", -1).length != 6)
                 throw new IllegalArgumentException();
             var versions = List.of(p.getProperty("migrations").split(",", -1));
             var prior = List.of(p.getProperty("predecessors").split(",", -1));
-            if (versions.indexOf(p.getProperty("cutover")) < 1 || new HashSet<>(prior).size() != prior.size() || !versions.subList(0, versions.size() - 1).containsAll(prior))
-                throw new IllegalArgumentException();
+            if (scoped) {
+                match(context + " cutover", "none", p.getProperty("cutover"));
+                if (!versions.getFirst().equals("1") || !(versions.size() == 1 ? prior.equals(List.of("none"))
+                        : prior.equals(versions.subList(0, versions.size() - 1)))) throw new IllegalArgumentException();
+                var relations = new HashSet<String>();
+                var additional = new java.util.HashMap<String, String>();
+                for (String key : p.stringPropertyNames()) {
+                    if (!key.startsWith("scope.")) continue;
+                    String[] scope = p.getProperty(key).split(",", -1);
+                    if (scope.length < 4 || scope.length % 2 != 0 || !relations.add(scope[0]) || !relations.add(scope[1]))
+                        throw new IllegalArgumentException();
+                    for (int i = 0; i < scope.length; i++) {
+                        if (i >= 5 && i % 2 == 1) {
+                            StorageLifecycleContract.Access.valueOf(scope[i]);
+                            String previous = additional.put(scope[i - 1], scope[i]);
+                            if (previous != null && !previous.equals(scope[i])) throw new IllegalArgumentException();
+                        } else if (!scope[i].matches("[a-z][a-z0-9_]{0,62}")) throw new IllegalArgumentException();
+                    }
+                }
+                if (relations.isEmpty() || !java.util.Collections.disjoint(relations, additional.keySet()))
+                    throw new IllegalArgumentException();
+            } else if (versions.indexOf(p.getProperty("cutover")) < 1 || new HashSet<>(prior).size() != prior.size()
+                    || !versions.subList(0, versions.size() - 1).containsAll(prior)) throw new IllegalArgumentException();
             int last = 0;
             for (String v : versions) {
                 if (!v.matches("[1-9][0-9]*") || Integer.parseInt(v) <= last || !p.getProperty(v, "").matches(
@@ -80,11 +104,28 @@ record ConformanceProfile(Properties pins, String binding) {
             }
             // The remaining keys must be exactly the observed Semantic Index Actions (StorageReview).
             for (String key : p.stringPropertyNames())
-                if (!FIELDS.contains(key) && !versions.contains(key) && !key.contains(".")) throw new IllegalArgumentException();
+                if (!fields.contains(key) && !versions.contains(key) && !key.contains(".")) throw new IllegalArgumentException();
             return new ConformanceProfile(p, pin + "\n" + digest + "\n");
         } catch (IOException | RuntimeException malformed) {
-            throw invalid(context, "one pinned schema-1 review", "missing, ambiguous or invalid");
+            throw invalid(context, "one pinned schema-1 or schema-2 review", "missing, ambiguous or invalid");
         }
+    }
+
+    boolean scoped() { return pins.getProperty("schema").equals("2"); }
+
+    String[] scope(String projection) {
+        String value = pins.getProperty(scoped() ? "scope." + projection : "scope");
+        if (value == null) throw invalid(projection, "reviewed storage scope", "missing");
+        return value.split(",", -1);
+    }
+
+    List<String> events(io.github.gmcnicol.kernel.application.ActionType<?, ?, ?> action) {
+        if (!scoped()) return List.of(action.eventTypes().getFirst().qualifiedName());
+        var expected = List.of(pins.getProperty("events." + action.qualifiedName(), "").split(",", -1));
+        var allowed = action.eventTypes().stream().map(e -> e.qualifiedName()).toList();
+        if (!allowed.containsAll(expected) || !expected.containsAll(allowed))
+            throw invalid(action.qualifiedName(), "ordered coverage of each bound Event", "incomplete");
+        return expected;
     }
 
     private static byte[] read(Path file) throws IOException {

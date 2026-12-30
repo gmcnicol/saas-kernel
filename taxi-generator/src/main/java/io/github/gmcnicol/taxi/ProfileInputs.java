@@ -51,6 +51,8 @@ record ProfileInputs(String approval, String profile) {
             if (!observed.equals(expected)) throw new IOException();
             var profile = new Properties();
             profile.load(new ByteArrayInputStream(bytes));
+            if (!java.util.Set.of("1", "2").contains(review.getProperty("schema"))
+                    || !review.getProperty("schema").equals(profile.getProperty("schema"))) throw new IOException();
             expected = profile.getProperty("index");
             observed = PackageCheck.sha256(new ByteArrayInputStream(index));
             if (!observed.equals(expected)) throw new IOException();
@@ -63,7 +65,13 @@ record ProfileInputs(String approval, String profile) {
                 report.setProperty("profile.claim", fixture == null ? "application" : "engineering-fixture-only");
                 report.setProperty("profile.lifecycle", profile.getProperty("lifecycle"));
                 report.setProperty("profile.predecessors", profile.getProperty("predecessors"));
-                report.setProperty("profile.projection", profile.getProperty("projection"));
+                report.setProperty("profile.schema", profile.getProperty("schema"));
+                if ("2".equals(profile.getProperty("schema"))) {
+                    for (String key : profile.stringPropertyNames()) {
+                        if (key.startsWith("scope.") || key.startsWith("operations.") || key.startsWith("events."))
+                            report.setProperty("profile." + key, profile.getProperty(key));
+                    }
+                } else report.setProperty("profile.projection", profile.getProperty("projection"));
                 report.setProperty("profile.export", profile.getProperty("export"));
                 report.setProperty("profile.erasure", profile.getProperty("erasure"));
                 report.setProperty("profile.downstream", profile.getProperty("downstream"));

@@ -23,10 +23,12 @@ final class StorageOwnership {
     private final Scope scope;
     private final String tenant;
 
-    StorageOwnership(JdbcTemplate db, Scope scope, Sample sample, String tenant) {
+    StorageOwnership(JdbcTemplate db, Scope scope, Sample sample, String tenant, java.util.List<Scope> scopes) {
         this.scope = scope;
         this.tenant = tenant;
-        if (!(sample.value() instanceof Boolean)) track(scope.history(), sample.column(), sample.value().toString());
+        for (var field : sample.components()) {
+            if (!(field.value() instanceof Boolean)) track(scope.history(), field.column(), field.value().toString());
+        }
         // Low-cardinality fields require structural checks (typed history, reviewed schema and unchanged other owners).
         var row = projection(db);
         row.forEach((column, value) -> {
@@ -36,7 +38,13 @@ final class StorageOwnership {
         });
         if (scope.projection().equals(sample.markerOwner()))
             assertTrue(row.containsValue(sample.marker()), "SK005 missing probe at public." + scope.projection() + "; seed a unique value");
-        for (String table : scope.additional().keySet()) otherRelations.put(table, contents(db, table));
+        for (var reviewed : scopes) {
+            for (String table : reviewed.additional().keySet()) otherRelations.put(table, contents(db, table));
+            if (!reviewed.equals(scope)) {
+                otherRelations.put(reviewed.projection(), contents(db, reviewed.projection()));
+                otherRelations.put(reviewed.history(), contents(db, reviewed.history()));
+            }
+        }
         // A low-cardinality or transformed value cannot identify the tenant that lost or gained a row.
         for (String table : Set.of(scope.projection(), scope.history())) otherRelations.put(table, contents(db, table));
     }
@@ -49,7 +57,7 @@ final class StorageOwnership {
 
     private String contents(JdbcTemplate db, String table) {
         String sql = "SELECT coalesce(jsonb_agg(t ORDER BY to_jsonb(t))::text, '[]') FROM " + table + " t";
-        return scope.additional().containsKey(table) ? db.queryForObject(sql, String.class)
+        return !scope.projection().equals(table) && !scope.history().equals(table) ? db.queryForObject(sql, String.class)
                 : db.queryForObject(sql + " WHERE tenant_id IS DISTINCT FROM ?", String.class, tenant);
     }
 

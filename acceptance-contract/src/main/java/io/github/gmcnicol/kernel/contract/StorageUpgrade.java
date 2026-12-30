@@ -102,21 +102,26 @@ final class StorageUpgrade {
 
     static void references(JdbcTemplate db, UUID id, Sample sample, String tenant, String version, String subject) {
         var action = sample.payload().actionType();
-        assertEquals(1, db.queryForObject("""
+        var expected = ContractListener.review().events(action);
+        for (int i = 0; i < expected.size(); i++) {
+            String name = expected.get(i);
+            var event = action.eventTypes().stream().filter(e -> e.qualifiedName().equals(name)).findFirst().orElseThrow();
+            assertEquals(1, db.queryForObject("""
                 SELECT count(*) FROM kernel.typed_intent i
                 JOIN kernel.typed_action_offer o ON (o.id, o.tenant_id) = (i.action_offer_id, i.tenant_id)
                 JOIN kernel.typed_evaluation_snapshot s ON (s.id, s.tenant_id) = (o.evaluation_snapshot_id, o.tenant_id)
                 JOIN kernel.typed_event e ON (e.intent_id, e.tenant_id) = (i.id, i.tenant_id)
                 WHERE i.id = ? AND i.tenant_id = ? AND i.status = 'SUCCEEDED' AND i.action_id = ?
-                    AND e.sequence = 1 AND e.event_type = ? AND i.subject_id = s.subject_id AND s.subject_id = ?
+                    AND e.sequence = ? AND e.event_type = ? AND e.event_contract_version = ? AND i.subject_id = s.subject_id AND s.subject_id = ?
                     AND i.subject_id = o.subject_id AND i.subject_type = s.subject_type AND i.subject_type = o.subject_type
                     AND i.action_id = o.action_id AND i.projection_type = s.projection_type AND e.projection_type = i.projection_type
                     AND i.payload_type = o.payload_type AND i.payload_type = ? AND i.projection_type = ?
                     AND i.expected_state_checksum = s.state_checksum AND o.state_checksum = s.state_checksum
-                    AND i.expected_state_version = s.state_version AND e.resulting_state_version = s.state_version + 1
-                    AND (SELECT count(*) FROM kernel.typed_event WHERE intent_id = i.id) = 1
-                """, Integer.class, id, tenant, action.qualifiedName(), action.eventTypes().getFirst().qualifiedName(),
-                subject, action.candidateType().qualifiedName(), action.projectionType().qualifiedName()),
+                    AND i.expected_state_version = s.state_version AND e.resulting_state_version = s.state_version + e.sequence
+                    AND (SELECT count(*) FROM kernel.typed_event WHERE intent_id = i.id) = ?
+                """, Integer.class, id, tenant, action.qualifiedName(), i + 1, name, event.contractVersion(),
+                subject, action.candidateType().qualifiedName(), action.projectionType().qualifiedName(), expected.size()),
                 "SK007 broken reference at kernel.typed_event; retain the Intent chain after " + version);
+        }
     }
 }

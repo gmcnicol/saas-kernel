@@ -127,7 +127,8 @@ final class ApplicationChecks {
         var persistence = new Persistence(inventory);
         checkDispatch(persistence);
         if (!persistence.technicalShapes.isEmpty()) contracts.add("StorageLifecycleContract");
-        new WriteChecks(inventory, persistence, exclusive).verify(classes, review);
+        new WriteChecks(inventory, persistence, exclusive).verify(classes, review, report,
+                actions.values().stream().filter(action -> slots.contains("HANDLER|" + action.name())).toList());
         new ReleaseChecks(inventory, persistence, roles, exclusive).verify();
         int number = 0;
         for (var effect : persistence.effects.values()) {

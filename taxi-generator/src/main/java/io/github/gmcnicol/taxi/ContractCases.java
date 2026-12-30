@@ -27,6 +27,12 @@ final class ContractCases {
     static Map<String, Map<String, Case>> expected(Path library, Path tests, Path build, Set<String> required,
             String mappings, Map<String, List<OperationProof.Required>> operations)
             throws IOException, MojoFailureException {
+        return expected(library, tests, build, required, mappings, operations, "");
+    }
+
+    static Map<String, Map<String, Case>> expected(Path library, Path tests, Path build, Set<String> required,
+            String mappings, Map<String, List<OperationProof.Required>> operations, String exact)
+            throws IOException, MojoFailureException {
         if (!Files.isDirectory(tests)) throw new MojoFailureException("SK009: missing Application test classes");
         var classes = new HashMap<String, ClassNode>();
         try (var paths = Files.walk(tests)) {
@@ -58,7 +64,11 @@ final class ContractCases {
                         missing.remove(name.substring(PACKAGE.length()));
                         String observed = name.equals(PACKAGE + "HttpRouteContract")
                                 ? observations(type, missing, mappings, operations) : "";
-                        for (var method : parent.methods) add(cases, test, parent.name.replace('/', '.'), method, observed);
+                        for (var method : parent.methods) {
+                            boolean caller = name.equals(PACKAGE + "StorageLifecycleContract")
+                                    && method.name.equals("promotesPendingInputAndRetainsOnlyReferencesAfterErasure");
+                            add(cases, test, parent.name.replace('/', '.'), method, caller ? exact : observed);
+                        }
                     } else if (parent != null) {
                         for (var method : parent.methods) {
                             if (method.desc.startsWith("()")) methods.add(method.name);

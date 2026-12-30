@@ -4,6 +4,8 @@ from pathlib import Path
 
 # These synthetic pins belong to the external test driver, never the candidate Maven module.
 PROFILES = {
+    'workflows/1.0': '9ce3288ab939097b418821fcb84a020846bbf9fe6f2268d3e2796657035d7cf6',
+    'workflows/1.1': '4da20ba31fd318543e4eb76761f7a7bbe26809e69ce09312bea0eeafd7eb93d5',
     'filing/1.0': 'c50eb925f9740167cc9cba229cb505348a1757bad3b0ed45867301268f722e7a',
     'filing/1.1': '0f0641e1215f8d3a79544c6d632af24e47670e65569599e15ed2e6707413f721',
     'project/1.0': '7caed2081d72bff0ef838c2b9868826179b54b352dea6c8cac7484cc8342a1d0',
@@ -18,6 +20,10 @@ def review(name):
         key = 'project/1.0'
     elif name == 'profile-wrong-application':
         key = 'crm/1.0'
+    elif name in ('greenfield', 'profile-before-parcel'):
+        key = 'workflows/1.0'
+    elif name in ('multi-workflow', 'multi-unproved', 'multi-cross-scope'):
+        key = 'workflows/1.1'
     elif name == 'profile-upgrade':
         key = 'filing/1.1'
     else:
@@ -45,6 +51,11 @@ CASES = {
     'remodelled': ('pass', '', ENABLED + 1),
     'crm': ('fail', 'SK002', 227),
     'profile-upgrade': ('pass', '', ENABLED),
+    'greenfield': ('pass', '', ENABLED),
+    'multi-workflow': ('pass', '', ENABLED),
+    'multi-unproved': ('fail', 'SK009', ENABLED),
+    'multi-cross-scope': ('fail', 'SK002', ENABLED),
+    'profile-before-parcel': ('rejected', 'SK007', 0),
     'profile-missing': ('rejected', 'SK007', 0),
     'profile-unapproved': ('rejected', 'SK007', 0),
     'profile-modified': ('rejected', 'SK007', 0),
@@ -70,6 +81,9 @@ CASES = {
     'migration-tamper': ('rejected', 'SK007', ENABLED - 1),
 }
 REQUIRED_DETAILS = {
+    'multi-cross-scope': ('packProjector', 'writes ledger_filing_change', 'PROJECTOR', 'isolate the canonical mutation'),
+    'multi-unproved': ('mismatched JUnit evidence', 'ShippingActions.ship', 'accept-worker'),
+    'profile-before-parcel': ('profile=workflows', 'observed=ca79e6af', 'independently pinned profile'),
     'profile-missing': ('ledgerling', 'missing-or-ambiguous', 'independently pinned profile'),
     'profile-unapproved': ('ledgerling', 'expected=' + '0' * 64, 'independently pinned profile'),
     'profile-modified': ('ledgerling', 'profile=filing', 'independently pinned profile'),

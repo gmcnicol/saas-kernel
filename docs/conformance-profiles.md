@@ -1,4 +1,4 @@
-# Conformance profiles, schema 1
+# Conformance profiles
 
 [ADR 0007](adr/0007-independent-conformance-profiles.md) is proposed. A profile is an expectation, not an implementation, a second semantic model or evidence of a pass. The examples under [qualification/profiles](../qualification/profiles/) are **synthetic review fixtures only**. They are outside all three Maven artefacts. No Design Authority approval is represented by those files or a green fixture run.
 
@@ -18,7 +18,13 @@ mvn -o clean verify -Dkernel.conformance=true \
 4. Require successful Maven verification and inspect `target/kernel-conformance/result.properties`. Compare `profile.*` with the independently selected pair and current approval. Check the module, run, tested inputs, final JAR, route/Action/mode cases and their checkpoints. Retain the original pair, approval provenance, source revision and receipt together. Reject `engineering-fixture-only` for Application acceptance. Omitted/false need neither review nor producer pins and give no verdict.
 5. For changes, retain the old bytes and propose a new version. Review updated Taxi identities, migration SHA-256 and Flyway checksums, predecessor set, scope and lifecycle evidence together. Replace the active operator pin only after independent approval. Repeat the entire qualification; old listener results cannot fill gaps. For rollback, restore a still-valid reviewed combination, not a previous report. Expire or withdraw pins in the independent channel. Refresh the offline pin set before release decisions.
 
-## Files and validation
+### Proposed admission check (#108)
+
+Use an existing Design Authority-controlled review checkout, not an Application branch or a new service. The independent reviewer maintains the active approval digest per Application there. Withdrawal removes that digest or replaces it with a newly reviewed one. The operator authenticates and refreshes the checkout before **each** admission, then supplies the selected read-only pair and pin to the offline runner. Reconfirm the same active pin before accepting the result. If currency cannot be established, defer admission; a disconnected build may still produce evidence.
+
+The protected launcher must come from outside the candidate checkout. Start with a clean output directory, no inherited review variables and independently selected producer identities. Run the enabled command above. Require a successful current report with `profile.claim=application`, `profile.purpose=application`, the selected approval digest, matching Application, profile bytes, provenance and an unexpired review. A synthetic regression may exercise this check but must never supply an admission pin. No protected launcher or active review channel is provisioned by this document.
+
+## Files and validation (schema 1)
 
 The directory contains exactly `approval.properties` and `profile.properties`, regular files, each at most 1 MiB. Use Java properties (ASCII, escaped Unicode if necessary), one field per line, no duplicate keys, no blank values. Hash original bytes including comments and line endings. No aliases, wildcard versions or classpath fallback. See [ConformanceProfile](../acceptance-contract/src/main/java/io/github/gmcnicol/kernel/contract/ConformanceProfile.java) and [ProfileInputs](../taxi-generator/src/main/java/io/github/gmcnicol/taxi/ProfileInputs.java).
 
@@ -47,6 +53,27 @@ SK007 rejects missing, ambiguous, unpinned, incompatible, changed or stale input
 
 `baseline` uses Filing 1.0. `profile-upgrade` adds an indexed `PracticeFilingSummary` Projected State (no new executable Action), V5 SQL index and updated adapter checksum, using Filing 1.1. V1–V3 exercise legacy conversion; V4 first establishes populated post-cutover storage and verifies references before applying V5. Compare the same three staged producer hashes in both cases. `remodelled` changes projection, Actions and shared-history ownership. `crm` uses a different Application identity, ownership, applied predicate and grants. Its existing SK002/SK003 failures must remain. These are tests of reviewed-input separation, not approval of any of these proposals.
 
-Schema 1 supports the bounded PostgreSQL adapter above, not arbitrary migrations or concurrent independent Action-bearing storage scopes. Additional read projections are bound through the Index. Other ownership patterns, multi-component inputs, greenfield layouts without this cutover, authenticated lifecycle commands or external systems need more proof before they can qualify. No product branch in the verifier is appropriate.
+Use schema 1 for the legacy cutover fixtures. A read-only projection in the Index does not count as an executable workflow.
+
+## Schema 2: one Application, many workflows
+
+**Implemented for engineering qualification; not independently approved.** The [workflows examples](../qualification/profiles/workflows/) keep a single approval, Semantic Index, policy and migration catalogue per invocation. Both files use `schema=2`. Profile versions remain `1.x`. Reuse the schema 1 invariants and routes; replace `projection`, `scope` and the bare Action keys with:
+
+| Key | Expectation |
+| --- | --- |
+| `scope.<qualified projection>` | Projection table, history table, subject column, applied boolean column, then zero or more pairs of additional table and access role, comma-separated. Use lower-case SQL identifiers. |
+| `owner.<qualified Action>` | `projection\|markerTable\|component:column,component:column` in generated record order. Provide non-null typed samples and a unique marker. Do not put payloads in the profile. |
+| `events.<qualified Action>` | Comma-separated qualified Event names in **execution order**, including repetitions. The Index defines allowable types, not their order or count. This adapter requires one success case covering every allowed type; alternative-only branches need a different adapter. |
+| `operations.<qualified Action>` | Comma-separated `VERB path` cases for actual registered MVC handlers. Each Action requires a POST worker case. Only include applicable presentations. A missing route or unproved mode fails. |
+
+The storage adapter supplies all samples and `scope(sample)`; the first sample uses the primary `scope()`. Match each Action to the generated projection, Candidate Payload, Events and bindings. The verifier checks every component in pending, promoted and extracted rows, one history row per Intent, ordered references, version increments, stale discard, replay, tenant isolation and selective cascade. [TypedActionService](../kernel/src/main/java/io/github/gmcnicol/kernel/internal/TypedActionService.java) advances one version per transition. The checks do not reconstruct intermediate domain values from receipts.
+
+Actions in one scope can share history. Distinct scopes can share an additional relation only with identical access. The verifier compares its contents and the other scopes' tables across lifecycle checkpoints. Cross-scope writable history, competing owners and additional grants do not qualify. A single workflow data adapter must read each reviewed state and history, with one scoped save/discard pair per history. Each projector can update only its Event's scope.
+
+Schema 2 covers greenfield installations, not legacy conversion. Require `cutover=none` and `predecessors=none` for V1. Later versions list all earlier migration versions explicitly. Replay each predecessor, seed existing projections, apply remaining migrations, compare the seeded rows and catalogue, restart and exercise all workflows. This is not a populated historical Intent chain; schema 1 separately verifies that conversion. Neither path proves authenticated export, product erasure or downstream deletion.
+
+**Evolution controls.** `greenfield` (1.0) starts with Filing. `multi-workflow` (1.1) adds V2, Parcel, a two-component shipping input and ordered packing and sending Events. Both scopes share the private `ledger_record` relation. The same producer JARs verify both versions. `profile-before-parcel` must reject the old approval at generation. `multi-unproved` keeps working storage and omits only the shipping dispatch proof. `multi-cross-scope` adds a packing projector write to Filing history on an unexercised branch. Passing JUnit suites alone must not qualify either change.
+
+## Trust boundary
 
 **Threat model:** assumes trusted Maven launch, review channel, clock, plugin, test JVM and fixture adapters, unchanged inputs during execution and a disposable database. Prevents accidental substitution, ambiguous lookup, drift and stale proof. Not a sandbox against a hostile build, compromised runner, mutable authority channel, dishonest reviewer or forged test process. Offline expiry cannot reveal a revocation not yet distributed. The authority must check the current active pin again before accepting evidence.
