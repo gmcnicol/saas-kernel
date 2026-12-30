@@ -10,7 +10,7 @@ import sys
 import tempfile
 import uuid
 
-from conformance_cases import CASES, REQUIRED_DETAILS
+from conformance_cases import CASES, REQUIRED_DETAILS, review
 from release import (CONTRACT, GENERATOR, GROUP, MAX_METADATA, ROOT, RUNTIME, ReleaseError, digest,
                      external_directory, properties, read_file, require, unique_object, verify)
 
@@ -31,9 +31,31 @@ def check_report(name, case, data, record, seen):
     for artifact in (GENERATOR, RUNTIME, CONTRACT):
         expected[artifact] = record['files'][f'{artifact}-{version}.jar']
     require(case['report'] == digest(data) and expected.items() <= report.items(), 'Wrong report identity: ' + name)
+    if case['status'] == 'pass' or name == 'crm':
+        folder, pin = review(name)
+        approval = read_file(folder / 'approval.properties', MAX_METADATA)
+        profile = read_file(folder / 'profile.properties', MAX_METADATA)
+        identity = properties(approval)
+        require(digest(approval) == pin == report['profile.approval']
+                and digest(profile) == identity['sha256'] == report['profile.sha256']
+                and report['profile.id'] == identity['profile'] and identity['purpose'] == 'fixture'
+                and report['profile.claim'] == 'engineering-fixture-only'
+                and all(report['profile.' + field] == identity[field] for field in
+                        ('application', 'purpose', 'authority', 'version', 'provenance', 'from', 'until')),
+                'Wrong profile or approval: ' + name)
     if case['status'] == 'pass':
         operations = 6 if name == 'extra-proven' else 4
-        require(report['operation-proof.version'] == '1'
+        modes = []
+        for i in range(operations):
+            prefix = f'operation-proof.{i}.'
+            modes.append(report[prefix + 'mode'])
+            require(report[prefix + 'observed'] == report[prefix + 'expected'] != ''
+                    and modes[-1] in ('accept-worker', 'present')
+                    and all(report[prefix + field] == report[field] for field in
+                            ('module', 'run', 'application', 'test-classpath', 'semantic-index', 'profile.id',
+                             'profile.version', 'profile.sha256', 'profile.approval', 'profile.provenance')),
+                    'Mismatched operation inputs or checkpoints: ' + name)
+        require(modes.count('accept-worker') == 2 and report['operation-proof.version'] == '2'
                 and {key for key in report if key.endswith('.outcome')} ==
                 {f'operation-proof.{i}.outcome' for i in range(operations)}
                 and all(report[f'operation-proof.{i}.outcome'] == 'passed' for i in range(operations))
@@ -74,9 +96,17 @@ def evidence(directory, stage, record, build, invocation=None):
         path = directory / name
         # Do not retain Maven logs, POMs, raw test reports or arbitrary harness output.
         allowed = {'exit-code', 'cases.txt', 'result.properties', 'fixture.patch'}
+        retained = {}
+        if name in ('baseline', 'remodelled', 'profile-upgrade', 'crm'):
+            folder, _ = review(name)
+            for key in ('approval.properties', 'profile.properties'):
+                retained[key] = read_file(folder / key, MAX_METADATA)
+                allowed.add(key)
         present = {p.name for p in path.iterdir()}
         require(invocation or present <= allowed, 'Unexpected retained evidence')
         data = {key: read_file(path / key, MAX_METADATA) for key in present & allowed}
+        require(invocation or retained.items() <= data.items(), 'Missing or changed profile evidence')
+        data.update(retained)
         passed = data.get('cases.txt', b'').splitlines()
         require(data['exit-code'].strip() == str(code).encode() and len(passed) == len(set(passed)) == tests
                 and all(line.strip() for line in passed), 'Missing exit or passing tests: ' + name)

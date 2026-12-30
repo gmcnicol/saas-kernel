@@ -21,7 +21,7 @@ def evidence_diff(base, app, output):
             if not path.is_file() or '.mvn' in path.parts or 'target' in path.parts:
                 continue
             previous = base / path.relative_to(app) if path.is_relative_to(app) else None
-            if path.suffix not in ('.java', '.sql', '.xml', '.py'):
+            if path.suffix not in ('.java', '.sql', '.xml', '.py', '.taxi'):
                 continue
             old = previous.read_text() if previous and previous.is_file() else ''
             current = path.read_text()
@@ -173,6 +173,22 @@ public class OwnershipProbe {
             replace(controller, response + '.build()', response + '.body("synthetic-canary")')
         else:
             replace(controller, response + '.build()', response + '.header("X-Leak", "synthetic-canary").build()')
+    elif name == 'wrong-transition':
+        replace(app / TEST / 'ApplicationBootTests.java', '"preparation_started", !records), candidate)',
+                '"preparation_started", !records, "client_reference", "unexpected"), candidate)')
+    elif name in ('profile-upgrade', 'profile-obsolete'):
+        with (app / 'src/main/resources/semantic-pack/schema.taxi').open('a') as schema:
+            schema.write('''
+@Contract(version = 1)
+@ProjectedState(subject = "io.github.gmcnicol.ledgerling.PracticeId")
+model PracticeFilingSummary {
+    practiceId: PracticeId
+    recordsOutstanding: Boolean
+}
+''')
+        migration = Path(__file__).parent / 'conformance/V5__index_filing_change.sql'
+        shutil.copyfile(migration, app / 'src/main/resources/db/application/migration' / migration.name)
+        replace(app / TEST / 'StorageLifecycleTests.java', '1887364429)', '1887364429, 1876695381)')
     elif name == 'migration-tamper':
         migration = app / 'src/main/resources/db/application/migration/V2__create_filing_projection.sql'
         with migration.open('a') as file:

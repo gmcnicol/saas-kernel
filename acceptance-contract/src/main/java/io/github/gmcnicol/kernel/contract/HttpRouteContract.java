@@ -32,10 +32,11 @@ public interface HttpRouteContract {
 
     record Registration(String verb, String pattern, Method handler) {}
     record Dispatch(Method handler, String actor) {}
+    record ExpectedState(java.util.Map<String, Object> projectionChanges, java.util.Map<String, Object> candidate) {}
     record Scenario(HttpRequest request, String tenant, Principal actor, String subject, UUID snapshot,
                     UUID offer, UUID intent, String projectionTable, String candidateTable,
                     Function<UUID, List<String>> expectedBodies, Consumer<Boolean> staleSource, Runnable failOnce,
-                    Consumer<Boolean> checkState) {}
+                    Consumer<Boolean> checkState, ExpectedState expectedState) {}
 
     List<Registration> registeredRoutes();
     int applicationPort();
@@ -47,6 +48,7 @@ public interface HttpRouteContract {
     JdbcTemplate owner();
     List<ActionType<?, ?, ?>> actions();
     Scenario prepare(String route, ActionType<?, ?, ?> action);
+    Runnable failAfterProjection(ActionType<?, ?, ?> action);
 
     @Test default void checksEveryProtectedRoute() throws Exception {
         var routes = new TreeSet<>(Set.of(getClass().getAnnotation(Covers.class).value()));

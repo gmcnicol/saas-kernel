@@ -98,6 +98,10 @@ class AuthorisedReadTests implements io.github.gmcnicol.kernel.contract.Authoris
                 List.of(new ExpectedField<>(ClientFilingRead.READ_DETAILS_REFERENCE, ReadValue.shown(new ClientReference("CLIENT-REF"))),
                         new ExpectedField<>(ClientFilingRead.READ_DETAILS_WORKING_NOTES, ReadValue.hidden())));
     }
+    public JdbcTemplate disclosureDatabase() {
+        return new JdbcTemplate(new DriverManagerDataSource(postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword()));
+    }
+
     public Fixture<ClientFilingRead> disclosureFixture() {
         var request = request(records(), new Principal("Client", "client-one"));
         var admin = new JdbcTemplate(new DriverManagerDataSource(postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword()));

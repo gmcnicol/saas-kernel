@@ -6,7 +6,7 @@ The generator deliberately uses the Taxi compiler as the front-end. Taxi owns pa
 
 ## Opt-in Application conformance
 
-After configuring an Application once, use the same command locally or in CI:
+After configuring an Application once and provisioning its [independently pinned profile](conformance-profiles.md), use the same command locally or in CI:
 
 ```sh
 mvn verify -Dkernel.conformance=true
@@ -41,7 +41,7 @@ respective plugin configurations. Do not set it on the command line.
 ```
 
 The [test-only library](adr/0006-test-only-acceptance-library.md) joins the release set from 0.4.0. Check [release availability](releasing.md) before external adoption. Run a configured example from this
-checkout with Java 25, Docker and the [native build prerequisites](getting-started.md):
+checkout with Java 25, Docker, the [native build prerequisites](getting-started.md) and the [Ledgerling fixture environment](conformance.md#run-the-controls):
 
 ```sh
 ./mvnw -pl applications/ledgerling -am verify -Dkernel.conformance=true -Dinvoker.skip=true

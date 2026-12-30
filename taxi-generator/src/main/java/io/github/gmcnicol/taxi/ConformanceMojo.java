@@ -31,7 +31,7 @@ public final class ConformanceMojo extends AbstractMojo {
     private static final String RUN = "kernel.conformance.runId";
     private static final String RESULT = "kernel-conformance/result.properties";
 
-    private record Generation(String basePackage, byte[] index, String run, String pluginHash) {}
+    private record Generation(String basePackage, byte[] index, String run, String pluginHash, ProfileInputs review) {}
 
     @Parameter(defaultValue = "${project}", readonly = true, required = true)
     private MavenProject project;
@@ -78,7 +78,8 @@ public final class ConformanceMojo extends AbstractMojo {
     static void generated(MavenProject project, String basePackage, byte[] index) throws IOException {
         String run = UUID.randomUUID().toString();
         project.getProperties().setProperty(RUN, run);
-        project.setContextValue(INDEX, new Generation(basePackage, index, run, PackageCheck.sha256(pluginFile())));
+        project.setContextValue(INDEX, new Generation(basePackage, index, run, PackageCheck.sha256(pluginFile()),
+                ProfileInputs.check(project, index, null)));
     }
 
     private static Path pluginFile() throws IOException {
@@ -101,7 +102,8 @@ public final class ConformanceMojo extends AbstractMojo {
             verify(report);
             report.setProperty("status", "pass");
         } catch (IOException | IllegalArgumentException e) {
-            String diagnostic = "SK008: check the Application build inputs: " + e.getMessage();
+            String diagnostic = String.valueOf(e.getMessage());
+            if (!diagnostic.startsWith("SK007:")) diagnostic = "SK008: check the Application build inputs: " + diagnostic;
             report.setProperty("diagnostic", diagnostic);
             throw new MojoFailureException(diagnostic, e);
         } catch (MojoFailureException failure) {
@@ -167,6 +169,8 @@ public final class ConformanceMojo extends AbstractMojo {
             throw new MojoFailureException("SK008: package a plain or Spring Boot Application JAR before verification");
         }
         var dependencies = DependencyCheck.verify(project, session, pluginArtifacts, runtime, index, report);
+        if (!generated.review().equals(ProfileInputs.check(project, generated.index(), report)))
+            throw new MojoFailureException("SK007: profile changed during this run; repeat with the pinned review");
         var application = new ApplicationChecks(index, generated.basePackage());
         String review = System.getenv("KERNEL_CONFORMANCE_OPERATIONS");
         Path operations = review == null ? null : Path.of(review);
@@ -178,7 +182,8 @@ public final class ConformanceMojo extends AbstractMojo {
             required.add("HttpRouteContract");
             required.addAll(routes);
         }
-        if (Files.isDirectory(classes.resolve("db/application/migration"))) required.add("StorageLifecycleContract");
+        required.add("StorageLifecycleContract");
+        required.add("AuthorisedDisclosureContract");
         report.setProperty("contracts", String.join(",", required));
         var mappings = routes.isEmpty() ? java.util.Map.<String, String>of() : application.httpRegistrations();
         var cases = ContractProof.verifiedCases(contracts.getFile().toPath(), Path.of(build.getTestOutputDirectory()),

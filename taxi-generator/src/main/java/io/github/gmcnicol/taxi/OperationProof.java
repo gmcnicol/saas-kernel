@@ -17,7 +17,7 @@ final class OperationProof {
 
     static Map<String, List<Required>> required(ApplicationChecks application, Properties index, Properties report)
             throws MojoFailureException {
-        report.setProperty("operation-proof.version", "1");
+        report.setProperty("operation-proof.version", "2");
         var inventory = application.inventory();
         var sites = new TreeMap<String, OperationInventory.Call>();
         for (var call : inventory.calls.values()) {
@@ -76,8 +76,10 @@ final class OperationProof {
                 if (policy == null || projector == null) throw missing(site + " " + name);
                 String key = "operation-proof." + number++ + ".";
                 String mode = worker ? "accept-worker" : "present";
-                String expected = "anonymous,tenant,actor,stale-source,exact-output,no-extra-effects,"
-                        + (worker ? "tenant-only,changed-authority,replay,live-lease,reclaim,retry,commit,audit" : "stale-pack,fresh-bound-offer");
+                String expected = "anonymous,tenant,actor," + (worker
+                        ? "tenant-only,changed-authority,stale-source,stale-retry,obsolete-authority-retry,exact-output,"
+                                + "no-extra-effects,replay,conflict,live-lease,reclaim,projection-rollback,retry,commit,audit,idempotent"
+                        : "stale-pack,stale-source,exact-output,no-extra-effects,fresh-bound-offer");
                 var targets = targets(report, action[3], worker);
                 if (targets.isEmpty() || !report.containsKey("semantic-pack.checksum")
                         || !report.containsKey("authorisation.checksum")) throw missing(site + " " + name + " inputs/targets");
@@ -88,6 +90,14 @@ final class OperationProof {
                         targets.toString());
                 report.setProperty(key + "case", id);
                 report.setProperty(key + "site", site);
+                report.setProperty(key + "destination", worker ? "HTTP:text/event-stream" : "HTTP:text/html");
+                if (report.containsKey("run")) {
+                    for (String input : List.of("module", "run", "application", "test-classpath", "semantic-index",
+                            "profile.id", "profile.version", "profile.sha256", "profile.approval", "profile.provenance")) {
+                        if (!report.containsKey(input)) throw missing(site + " " + input);
+                        report.setProperty(key + input, report.getProperty(input));
+                    }
+                }
                 report.setProperty(key + "mode", mode);
                 report.setProperty(key + "target", targets.toString());
                 for (String role : List.of("APPLICABILITY:" + name, "HANDLER:" + name, "PROJECTOR:" + action[3])) {
@@ -96,7 +106,7 @@ final class OperationProof {
                 report.setProperty(key + "expected", expected);
                 report.setProperty(key + "outcome", "unverified");
                 cases.computeIfAbsent(route, ignored -> new ArrayList<>()).add(
-                        new Required(key, site + " " + mode + " " + name + " " + targets, id));
+                        new Required(key, site + " " + mode + " " + name + " " + targets, id + "|" + expected));
             }
             if (!cases.containsKey(route)) throw missing(site);
         }

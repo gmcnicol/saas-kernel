@@ -51,7 +51,8 @@ public interface StorageLifecycleContract {
         var completed = new HashSet<String>();
         for (var version : required) isolated(db -> {
             StorageUpgrade.kernel(db, "5");
-            StorageUpgrade.application(db, version);
+            String seedVersion = review.legacySeed(version);
+            StorageUpgrade.application(db, seedVersion);
             // Before projected storage exists no live subject can own a recovered record.
             boolean live = db.queryForObject("SELECT to_regclass(?) IS NOT NULL", Boolean.class, scope().projection());
             var samples = samples();
@@ -63,6 +64,16 @@ public interface StorageLifecycleContract {
                 return StorageUpgrade.legacy(db, sample, tenant, "prior", "SUCCEEDED");
             }).toList();
             UUID historical = StorageUpgrade.legacy(db, samples.getFirst(), "erased", "prior", "SUCCEEDED");
+            if (!seedVersion.equals(version)) {
+                // Establish a populated post-cutover predecessor before the new migration runs.
+                StorageUpgrade.application(db, version);
+                StorageUpgrade.kernel(db, "latest");
+                for (int i = 0; i < samples.size(); i++) {
+                    var sample = samples.get(i);
+                    StorageUpgrade.references(db, intents.get(i), sample, sample.column(), version);
+                    history(db, sample, sample.column(), intents.get(i), true);
+                }
+            }
             StorageUpgrade.application(db, "latest");
             StorageUpgrade.kernel(db, "latest");
             review.migrations(db, scope().migrationChecksums());

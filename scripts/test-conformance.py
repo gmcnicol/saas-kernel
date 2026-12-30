@@ -337,6 +337,10 @@ def standalone_tests(target):
 
 
 def rejected(name, target, log, details):
+    if name.startswith('profile-'):
+        require(all(item in log for item in details) and 'Tests run:' not in log,
+                f'{name}: expected profile refusal at generation')
+        return ' '.join(details)
     if name == 'missing-goal':
         require('SK009: bind' in log and 'conformance to verify' in log, 'Missing binding was not diagnosed')
         return 'SK009: bind generate to generate-sources and conformance to verify once each'
@@ -356,7 +360,7 @@ def rejected(name, target, log, details):
 
 def regression(work, output, version, identities, reactor, library):
     import conformance_fixtures as fixtures
-    from conformance_cases import CASES, REQUIRED_DETAILS
+    from conformance_cases import CASES, REQUIRED_DETAILS, review_environment
 
     base = work / 'ledgerling'
     pipeline = work / 'pipeline'
@@ -413,6 +417,13 @@ def regression(work, output, version, identities, reactor, library):
             command.append('-DskipTests')
         command.append('verify')
         env = dict(os.environ, MAVEN_BASEDIR=str(app), MAVEN_SKIP_RC='true', MAVEN_ARGS='')
+        review_environment(env, name, flag == 'true')
+        if name == 'profile-modified':
+            modified = directory / 'changed-review'
+            shutil.copytree(env['KERNEL_CONFORMANCE_REVIEW'], modified)
+            with (modified / 'profile.properties').open('a') as profile:
+                profile.write('# changed after review\n')
+            env['KERNEL_CONFORMANCE_REVIEW'] = str(modified)
         log_file = evidence / 'maven.log'
         with log_file.open('w') as stream:
             print(shlex.join(command), file=stream, flush=True)
@@ -429,7 +440,7 @@ def regression(work, output, version, identities, reactor, library):
         if status == 'rejected':
             require(not report.exists() and CLAIM not in log, f'{name}: unexpected verdict')
             failure = rejected(name, target, log, (rule, *details))
-            if name == 'missing-goal':
+            if not count:
                 detail = failure
             else:
                 detail, run_id, report_hash = failure

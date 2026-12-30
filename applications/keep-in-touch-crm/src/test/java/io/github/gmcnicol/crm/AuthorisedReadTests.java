@@ -84,6 +84,10 @@ class AuthorisedReadTests implements io.github.gmcnicol.kernel.contract.Authoris
         var admin = new JdbcTemplate(new DriverManagerDataSource(postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword()));
         admin.update("INSERT INTO read_contact SELECT ?, 'other-network-' || n, 'same-human', 'member', 'OTHER-NETWORK', 'PRIVATE' FROM generate_series(1, ?) n", f.request().tenantId(), copies);
     }
+    public JdbcTemplate disclosureDatabase() {
+        return new JdbcTemplate(new DriverManagerDataSource(postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword()));
+    }
+
     public Fixture<NetworkContactRead> disclosureFixture() {
         var request = request("disclosure-" + UUID.randomUUID());
         var admin = new JdbcTemplate(new DriverManagerDataSource(postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword()));

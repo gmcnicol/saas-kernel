@@ -65,7 +65,7 @@ class QualificationTests(PromotionFixture):
     def test_no_receipt_on_missing_failed_or_unrelated_consumer_proof(self):
         self.candidate('0.4.1')
         for scenario in ('nonzero', 'failure', 'skipped', 'generic', 'wrong-exit', 'count-only', 'stale',
-                         'partial-operation', 'wrong-module', 'wrong-jar', 'wrong-invocation', 'wrong-receipt', 'reused-run', 'changed-stage'):
+                         'partial-operation', 'missing-checkpoint', 'wrong-profile', 'wrong-module', 'wrong-jar', 'wrong-invocation', 'wrong-receipt', 'reused-run', 'changed-stage'):
             with self.subTest(scenario=scenario):
                 self.qualify(scenario)
                 failure = self.base / 'evidence-failure/failure.json'

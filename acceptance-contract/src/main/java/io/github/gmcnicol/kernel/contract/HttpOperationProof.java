@@ -4,6 +4,7 @@ import static io.github.gmcnicol.kernel.contract.HttpRouteContract.identity;
 import static org.junit.jupiter.api.Assertions.*;
 
 import io.github.gmcnicol.kernel.application.ActionType;
+import io.github.gmcnicol.kernel.application.IntentFailureReason;
 import io.github.gmcnicol.kernel.application.IntentStatus;
 import io.github.gmcnicol.kernel.application.Kernel;
 import io.github.gmcnicol.kernel.contract.HttpRouteContract.Scenario;
@@ -58,7 +59,9 @@ final class HttpOperationProof {
                 .filter(r -> route.equals(r.verb() + " " + r.pattern())).toList();
         assertEquals(1, handlers.size(), "SK009: ambiguous dispatch");
         expectedHandler = handlers.getFirst().handler();
+        var results = new java.util.StringJoiner(",");
         deny(request, null, unchanged, enabled);
+        results.add("anonymous");
         Observation alternate = null;
         if (enabled) {
             String tenant = app.otherTenantAuthorization();
@@ -69,6 +72,7 @@ final class HttpOperationProof {
             var tenantActor = deny(request, tenant, unchanged, true);
             if (tenantActor == null || tenantActor.isBlank() || tenantActor.equals(s.actor().id())
                     || tenantActor.equals(app.otherActorId())) throw new Violation("wrong cross-tenant actor");
+            results.add("tenant");
             if (worker) {
                 checkActor(app.otherActorId(), deny(request, actor, unchanged, true));
                 // Isolate tenant denial: a mismatched actor alone would also reject the original request.
@@ -79,6 +83,7 @@ final class HttpOperationProof {
                 } finally {
                     assertEquals(1, db.update(bind, s.actor().id(), s.offer(), tenantActor));
                 }
+                results.add("actor").add("tenant-only");
                 String checksum = db.queryForObject("select authorisation_bundle_checksum from kernel.typed_action_offer where id=?",
                         String.class, s.offer());
                 changeBundle(s, "0".repeat(64));
@@ -87,9 +92,11 @@ final class HttpOperationProof {
                 } finally {
                     changeBundle(s, checksum);
                 }
+                results.add("changed-authority");
             } else {
                 // Another permitted actor must receive a distinct offer bound to that actor.
                 alternate = allowed(withCredentials(request, actor), s, action, app.otherActorId(), true);
+                results.add("actor");
                 String pack = "update kernel.typed_evaluation_snapshot set semantic_pack_checksum=? where id=?";
                 assertEquals(1, db.update(pack, "0".repeat(64), s.snapshot()));
                 try {
@@ -97,6 +104,7 @@ final class HttpOperationProof {
                 } finally {
                     assertEquals(1, db.update(pack, alternate.pack(), s.snapshot()));
                 }
+                results.add("stale-pack");
             }
             s.staleSource().accept(true);
             try {
@@ -104,11 +112,19 @@ final class HttpOperationProof {
             } finally {
                 s.staleSource().accept(false);
             }
+            results.add("stale-source");
+            if (worker) {
+                deniedRetry(route, s, action, false);
+                results.add("stale-retry");
+                deniedRetry(route, s, action, true);
+                results.add("obsolete-authority-retry");
+            }
         }
 
         var observation = allowed(request, s, action, s.actor().id(), enabled);
         if (!enabled) return "";
         if (alternate != null && !observation.equals(alternate)) throw new Violation("inconsistent offer authority");
+        results.add("exact-output").add("no-extra-effects");
         var targets = new TreeSet<>(Set.of(s.projectionTable()));
         if (worker) {
             targets.add(s.candidateTable());
@@ -120,8 +136,20 @@ final class HttpOperationProof {
             headers(response, false);
             checkBody(response.body(), s, s.offer());
             replay.expect(Map.of());
-            worker(s, action);
-        }
+            results.add("replay");
+            // Trace context is part of Kernel request identity. Change it, not the authenticated principal.
+            var conflicting = HttpRequest.newBuilder(request, (name, value) -> !name.equalsIgnoreCase("traceparent"))
+                    .header("traceparent", "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01").build();
+            var conflict = client.send(conflicting, HttpResponse.BodyHandlers.ofByteArray());
+            assertEquals(409, conflict.statusCode(), "SK009: conflicting Intent must not be accepted");
+            checkDenial(conflict);
+            var rejected = app.takeDispatch();
+            checkActor(s.actor().id(), rejected.actor());
+            assertEquals(expectedHandler, rejected.handler());
+            replay.expect(Map.of());
+            results.add("conflict");
+            worker(s, action, results);
+        } else results.add("fresh-bound-offer");
         var event = action.eventTypes().getFirst();
         return String.join("|", route, observation.handler(), worker ? "accept-worker" : "present", action.qualifiedName(),
                 action.projectionType().qualifiedName() + "@" + action.projectionType().contractVersion(),
@@ -130,7 +158,7 @@ final class HttpOperationProof {
                 factory(TypedApplicabilityPolicy.class, bean -> bean.actionType() == action),
                 factory(TypedIntentHandler.class, bean -> bean.actionType() == action),
                 factory(TypedEventProjector.class, bean -> bean.eventType() == event),
-                observation.pack(), observation.bundle(), targets.toString());
+                observation.pack(), observation.bundle(), targets.toString(), results.toString());
     }
 
     private <T> String factory(Class<T> type, Predicate<T> matches) {
@@ -192,6 +220,7 @@ final class HttpOperationProof {
                     action.projectionType().qualifiedName(), action.projectionType().contractVersion(),
                     action.candidateType().qualifiedName(), action.candidateType().contractVersion()),
                     "SK009: wrong pending intent");
+            if (enabled) candidate(s, false);
             s.checkState().accept(false);
         }
         checkBody(response.body(), s, offer);
@@ -221,7 +250,50 @@ final class HttpOperationProof {
         return response;
     }
 
-    private void worker(Scenario s, ActionType<?, ?, ?> action) {
+    private void deniedRetry(String route, Scenario original, ActionType<?, ?, ?> action, boolean obsolete) throws Exception {
+        var s = app.prepare(route, action);
+        assertTrue(original.request().uri().equals(s.request().uri()) && "POST".equals(s.request().method())
+                && original.tenant().equals(s.tenant()) && original.actor().equals(s.actor())
+                && original.offer().equals(s.offer()) && !original.intent().equals(s.intent()));
+        var accepted = allowed(s.request(), s, action, s.actor().id(), true);
+        s.failOnce().run();
+        var before = new OperationState(db);
+        var now = Instant.now().plusSeconds(1);
+        var failed = kernel.processNext(now).orElseThrow();
+        assertEquals(s.intent(), failed.id());
+        assertEquals(IntentStatus.RETRY_WAIT, failed.status());
+        before.expect(Map.of("kernel.typed_intent_audit", 2), "kernel.typed_intent");
+        if (obsolete) changeBundle(s, "0".repeat(64));
+        else s.staleSource().accept(true);
+        try {
+            var pending = new OperationState(db);
+            var terminal = kernel.processNext(now.plusSeconds(61)).orElseThrow();
+            assertEquals(s.intent(), terminal.id());
+            assertEquals(s.offer(), terminal.actionOfferId());
+            assertEquals(obsolete ? IntentStatus.FAILED : IntentStatus.STALE, terminal.status());
+            assertEquals(obsolete ? IntentFailureReason.AUTHORISATION_DENIED : IntentFailureReason.STATE_OR_SEMANTIC_STALE,
+                    terminal.failureReason().orElseThrow());
+            pending.expectDiscard(s.candidateTable());
+            assertEquals(0, db.queryForObject("select count(*) from " + s.candidateTable()
+                    + " where tenant_id=? and intent_id=?", Integer.class, s.tenant(), s.intent()));
+            var done = new OperationState(db);
+            assertTrue(kernel.processNext(now.plusSeconds(120)).isEmpty());
+            done.expect(Map.of());
+        } finally {
+            if (obsolete) changeBundle(s, accepted.bundle());
+            else s.staleSource().accept(false);
+        }
+    }
+
+    private void worker(Scenario s, ActionType<?, ?, ?> action, java.util.StringJoiner results) {
+        var expected = projection(s);
+        var changes = s.expectedState().projectionChanges();
+        assertFalse(changes.isEmpty() || !expected.keySet().containsAll(changes.keySet())
+                || changes.containsKey("state_version") || changes.containsKey("tenant_id") || changes.containsKey(scope(s)[2]));
+        for (var change : changes.entrySet()) {
+            assertFalse(java.util.Objects.equals(expected.put(change.getKey(), change.getValue()), change.getValue()));
+        }
+        expected.put("state_version", Math.addExact((Long) expected.get("state_version"), 1L));
         var now = Instant.now().plusSeconds(1);
         UUID token = UUID.randomUUID();
         assertEquals(s.intent(), db.queryForObject("""
@@ -230,15 +302,19 @@ final class HttpOperationProof {
         var leased = new OperationState(db);
         assertTrue(kernel.processNext(now).isEmpty(), "SK009: live worker lease stolen");
         leased.expect(Map.of());
+        results.add("live-lease");
         assertEquals(1, db.update("update kernel.typed_intent set lease_until=now()-interval '1 second' where id=? and lease_token=?",
                 s.intent(), token));
-        s.failOnce().run();
+        var projected = app.failAfterProjection(action);
         var retry = new OperationState(db);
         var failed = kernel.processNext(now).orElseThrow();
         assertEquals(s.intent(), failed.id());
         assertEquals(s.offer(), failed.actionOfferId());
         assertEquals(IntentStatus.RETRY_WAIT, failed.status(), "SK009: retry the reclaimed intent");
+        projected.run();
         retry.expect(Map.of("kernel.typed_intent_audit", 2), "kernel.typed_intent");
+        s.checkState().accept(false);
+        results.add("reclaim").add("projection-rollback");
         var pending = new OperationState(db);
         assertTrue(kernel.processNext(now).isEmpty(), "SK009: premature retry");
         pending.expect(Map.of());
@@ -248,6 +324,7 @@ final class HttpOperationProof {
         assertEquals(IntentStatus.SUCCEEDED, completed.status(), "SK009: recover the same intent");
         pending.expect(Map.of("kernel.typed_intent_audit", 2, "kernel.typed_event", 1, "kernel.typed_projected_state", 1),
                 "kernel.typed_intent", "public." + s.candidateTable(), "public." + s.projectionTable());
+        results.add("retry");
         var events = kernel.findIntentEvents(s.tenant(), s.intent());
         assertEquals(1, events.size(), "SK009: expected one event");
         var event = action.eventTypes().getFirst();
@@ -261,10 +338,38 @@ final class HttpOperationProof {
                 and status='SUCCEEDED' and attempt_count=3 and lease_token is null and lease_until is null
                 and next_attempt_at is null and completed_at is not null
                 """, Integer.class, s.tenant(), s.intent(), s.offer()), "SK009: wrong committed intent");
+        if (!expected.equals(projection(s))) throw new Violation("wrong projected row");
+        candidate(s, true);
         s.checkState().accept(true);
         var committed = new OperationState(db);
         assertTrue(kernel.processNext(now.plusSeconds(120)).isEmpty(), "SK009: duplicate worker execution");
         committed.expect(Map.of());
+        results.add("commit").add("audit").add("idempotent");
+    }
+
+    private String[] scope(Scenario s) {
+        String[] fields = ContractListener.review().pins().getProperty("scope").split(",");
+        assertTrue(fields[0].equals(s.projectionTable()) && fields[1].equals(s.candidateTable())
+                && java.util.Arrays.stream(fields, 0, 4).allMatch(name -> name.matches("[a-z][a-z0-9_]*")),
+                "SK009: unsupported operation storage");
+        return fields;
+    }
+
+    private Map<String, Object> projection(Scenario s) {
+        var fields = scope(s);
+        return new java.util.HashMap<>(db.queryForMap("select * from public." + fields[0]
+                + " where tenant_id=? and " + fields[2] + "=?", s.tenant(), s.subject()));
+    }
+
+    private void candidate(Scenario s, boolean applied) {
+        var fields = scope(s);
+        var expected = new java.util.HashMap<>(s.expectedState().candidate());
+        expected.put("tenant_id", s.tenant());
+        expected.put("intent_id", s.intent());
+        expected.put(fields[2], s.subject());
+        expected.put(fields[3], applied);
+        var row = db.queryForMap("select * from public." + fields[1] + " where tenant_id=? and intent_id=?", s.tenant(), s.intent());
+        assertTrue(expected.equals(row), "SK009: wrong candidate row");
     }
 
     private static HttpRequest withCredentials(HttpRequest request, String credentials) {

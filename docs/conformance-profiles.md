@@ -1,0 +1,52 @@
+# Conformance profiles, schema 1
+
+[ADR 0007](adr/0007-independent-conformance-profiles.md) is proposed. A profile is an expectation, not an implementation, a second semantic model or evidence of a pass. The examples under [qualification/profiles](../qualification/profiles/) are **synthetic review fixtures only**. They are outside all three Maven artefacts. No Design Authority approval is represented by those files or a green fixture run.
+
+## Operator procedure
+
+1. The Application proposes an immutable directory for each profile version. Include its generated Semantic Index, policy and migration sources for review **separately** from the two-file directory. Identify affected entry points, ownership, historical references, storage lifecycle and external obligations. Review the actual schema, handlers, SQL effects, policies, expected outputs and synthetic inputs, not just a digest.
+2. The Design Authority independently checks those materials, owns approval identity and validity and records the decision in an access-controlled review repository. It pins the exact profile in `approval.properties`. Supply the SHA-256 of that **approval file** through an authenticated independent channel, for example an operator's verified checkout of the authority's signed review commit. Record the checkout reference and active pin outside the candidate workspace. Never compute the trusted pin from the candidate or its proposed approval. Hashes are integrity checks, not signatures.
+3. Distribute one read-only copy of the approved pair per invocation by local media or CI input. The trusted operator chooses the current pin for the intended Application. CI must use a protected launcher and independent review revision, not a PR-controlled variable, POM, test adapter or directory scan. Run separate commands for different Applications. No service or network access is required once inputs and Maven dependencies are available.
+
+```sh
+export KERNEL_CONFORMANCE_REVIEW=/reviews/example.workflow/1.2
+export KERNEL_CONFORMANCE_APPROVAL_SHA256="$operator_supplied_approval_digest"
+mvn -o clean verify -Dkernel.conformance=true \
+  -Dkernel.conformance.identities=/reviews/producer-identities.properties
+```
+
+4. Require successful Maven verification and inspect `target/kernel-conformance/result.properties`. Compare `profile.*` with the independently selected pair and current approval. Check the module, run, tested inputs, final JAR, route/Action/mode cases and their checkpoints. Retain the original pair, approval provenance, source revision and receipt together. Reject `engineering-fixture-only` for Application acceptance. Omitted/false need neither review nor producer pins and give no verdict.
+5. For changes, retain the old bytes and propose a new version. Review updated Taxi identities, migration SHA-256 and Flyway checksums, predecessor set, scope and lifecycle evidence together. Replace the active operator pin only after independent approval. Repeat the entire qualification; old listener results cannot fill gaps. For rollback, restore a still-valid reviewed combination, not a previous report. Expire or withdraw pins in the independent channel. Refresh the offline pin set before release decisions.
+
+## Files and validation
+
+The directory contains exactly `approval.properties` and `profile.properties`, regular files, each at most 1 MiB. Use Java properties (ASCII, escaped Unicode if necessary), one field per line, no duplicate keys, no blank values. Hash original bytes including comments and line endings. No aliases, wildcard versions or classpath fallback. See [ConformanceProfile](../acceptance-contract/src/main/java/io/github/gmcnicol/kernel/contract/ConformanceProfile.java) and [ProfileInputs](../taxi-generator/src/main/java/io/github/gmcnicol/taxi/ProfileInputs.java).
+
+Both files require the same `schema=1`, `application=groupId:artifactId` (stable Maven identity without release version), `profile` (stable identifier), `version=1.<nonnegative integer>` and `rules=SK001-SK009/0.4.0`. One exact rule set per approval. The approval alone adds:
+
+- `sha256`: lowercase SHA-256 of `profile.properties`; `authority` and `provenance`: non-secret reviewer and immutable review identifiers.
+- `from`, `until`: UTC instants, inclusive start, exclusive end. The independently pinned approval selects the exact version, not the highest available one.
+- `purpose=application` for the operator channel. The regression runner instead explicitly sets `KERNEL_CONFORMANCE_FIXTURE_SHA256` for `purpose=fixture`. Neither mode accepts the other pin or both together. [Fixture pins](../scripts/conformance_cases.py) live in the driver, not the Application. This tests mechanics, **not** independent provenance of the driver itself.
+
+The profile alone adds these required fields:
+
+| Field | Meaning and supported shape |
+| --- | --- |
+| `index`, `policy`, `projection` | SHA-256 of generated Semantic Index, Authorisation Bundle checksum, qualified Action-bearing projection. The Index supplies contracts, types, versions, Candidate Payloads, Events and binding identities. No second field language. |
+| `scope` | Comma-separated projection relation, shared history relation, subject column, applied predicate, additional relation and its `PRIVATE` or `WORKER_INSERT` role. `StorageSchema` enforces the grant, policy and cascade templates. |
+| One key per qualified Action | Candidate record component, sole history column, high-cardinality probe owner. One component, one Event, one sample per Action. Missing or surplus Actions fail. |
+| `migrations`, `cutover`, `predecessors` | Ordered, strictly increasing positive version numbers separated by commas; first Application version converting legacy payloads; explicit nonempty set of supported earlier versions. These lists are independent. Each migration number is also a key with value `Vn__name.sql <signed Flyway checksum> <sha256>`. |
+| `catalogue=postgres18-replay-rls-v1` | The pinned DDL is the reviewed definition of columns, indexes and local constraints. Replay it in an isolated Kernel-only cluster and compare the live catalogue both ways. Independent role/tenant policies, grants, foreign keys and ownership still apply. Additional triggers, routines, views, jobs and other indirect effects have **no** permitted template here. Unknown effects fail, even in pinned SQL. |
+| `lifecycle=pending-promote-discard-cascade`, `receipts=references-only` | Promote pending input in place, discard stale/failed input, physically cascade deletion, verify logical absence and retained references. No duplicated durable values in evidence. |
+| `routes`, `export=storage-only`, `erasure=storage-only`, `downstream=not-qualified` | Comma-separated primary `VERB path class.method` inventory and explicit limits. Product lifecycle and external deletion cannot be claimed by changing these strings. |
+| `exceptions=none` | No invariant waivers. The separate, narrow [technical-operation review](conformance.md#narrow-technical-operations) remains independently required where applicable. |
+
+SK007 rejects missing, ambiguous, unpinned, incompatible, changed or stale inputs. SK005 checks semantic ownership. SK008 checks binary identity. SK009 reconciles current proofs against the observed registrations and contracts. Generation can refuse before there is a module report. Restore the independently reviewed inputs and rerun; never update the expected checksum just to match a failing candidate.
+
+## Evolution and limits
+
+`baseline` uses Filing 1.0. `profile-upgrade` adds an indexed `PracticeFilingSummary` Projected State (no new executable Action), V5 SQL index and updated adapter checksum, using Filing 1.1. V1–V3 exercise legacy conversion; V4 first establishes populated post-cutover storage and verifies references before applying V5. Compare the same three staged producer hashes in both cases. `remodelled` changes projection, Actions and shared-history ownership. `crm` uses a different Application identity, ownership, applied predicate and grants. Its existing SK002/SK003 failures must remain. These are tests of reviewed-input separation, not approval of any of these proposals.
+
+Schema 1 supports the bounded PostgreSQL adapter above, not arbitrary migrations or concurrent independent Action-bearing storage scopes. Additional read projections are bound through the Index. Other ownership patterns, multi-component inputs, greenfield layouts without this cutover, authenticated lifecycle commands or external systems need more proof before they can qualify. No product branch in the verifier is appropriate.
+
+**Threat model:** assumes trusted Maven launch, review channel, clock, plugin, test JVM and fixture adapters, unchanged inputs during execution and a disposable database. Prevents accidental substitution, ambiguous lookup, drift and stale proof. Not a sandbox against a hostile build, compromised runner, mutable authority channel, dishonest reviewer or forged test process. Offline expiry cannot reveal a revocation not yet distributed. The authority must check the current active pin again before accepting evidence.

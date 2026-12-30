@@ -21,19 +21,20 @@ import java.util.Map;
 import java.util.Properties;
 import org.springframework.jdbc.core.JdbcTemplate;
 
-/** Storage-v1 reviews travel with the SK008 producer, never with the Application adapter. */
+/** The external review pins expectations. Only the runtime owns Kernel migrations. */
 final class StorageReview {
-    private final Properties pins = new Properties();
+    private final Properties pins;
 
     private StorageReview(String projection) {
-        assertTrue(projection.matches("[A-Za-z_$][A-Za-z0-9_$]*(\\.[A-Za-z_$][A-Za-z0-9_$]*)+"),
-                "SK007 invalid projection identity; use a generated qualified name");
-        String resource = "META-INF/saas-kernel/storage-v1/" + projection + ".properties";
-        try (var in = producerResource(StorageReview.class, resource).toURL().openStream()) {
-            pins.load(in);
-        } catch (IOException error) {
-            fail("SK007 missing storage-v1 review at " + projection + "; obtain an independently pinned lifecycle review");
-        }
+        pins = ContractListener.review().pins();
+        var loader = StorageReview.class.getClassLoader();
+        assertTrue(loader.getResource("META-INF/saas-kernel/storage-v1/" + projection + ".properties") == null
+                        && loader.getResource("META-INF/saas-kernel/profile.properties") == null,
+                "SK007 ambiguous profile for " + projection + "; remove classpath reviews and use the pinned external pair");
+        assertTrue(projection.equals(pins.getProperty("projection")),
+                "SK007 " + pins.getProperty("application") + " profile=" + pins.getProperty("profile")
+                        + " expected=" + pins.getProperty("projection") + " observed=" + projection
+                        + "; supply the review for this Semantic Index");
     }
 
     private static URI producerResource(Class<?> producer, String resource) throws IOException {
@@ -101,6 +102,12 @@ final class StorageReview {
         return List.of(pins.getProperty("predecessors").split(","));
     }
 
+    String legacySeed(String version) {
+        var versions = List.of(pins.getProperty("migrations").split(","));
+        int cutover = versions.indexOf(pins.getProperty("cutover"));
+        return versions.indexOf(version) < cutover ? version : versions.get(cutover - 1);
+    }
+
     void migrations(JdbcTemplate db, List<Integer> adapter) {
         for (String script : db.queryForList("""
                 SELECT script FROM kernel.flyway_kernel_schema_history WHERE type <> 'SCHEMA'
@@ -112,8 +119,7 @@ final class StorageReview {
                 fail("SK007 cannot verify Kernel migration at " + script + "; restore the SK008-pinned runtime");
             }
         }
-        var versions = new java.util.ArrayList<>(predecessors());
-        versions.add(pins.getProperty("cutover"));
+        var versions = List.of(pins.getProperty("migrations").split(","));
         var rows = db.queryForList("""
                 SELECT version, script, checksum, success, type FROM public.flyway_application_schema_history
                 ORDER BY installed_rank

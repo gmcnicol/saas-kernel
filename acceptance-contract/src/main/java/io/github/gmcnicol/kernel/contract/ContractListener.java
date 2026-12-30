@@ -30,6 +30,14 @@ public final class ContractListener implements TestExecutionListener {
     static void observedOperations(String cases) { OPERATIONS.set(cases); }
 
     private final Map<String, StringBuilder> events = new HashMap<>();
+    private static volatile ConformanceProfile profile;
+
+    static ConformanceProfile review() {
+        var current = ConformanceProfile.current();
+        if (!current.equals(profile)) throw new AssertionError("SK007 review changed during testing; restart with one pinned profile");
+        return current;
+    }
+
     private Path pending;
     private String inputs;
     private java.net.URL tests;
@@ -51,9 +59,10 @@ public final class ContractListener implements TestExecutionListener {
                 throw new IllegalStateException("Test the Application from this module's compiled classes");
             }
             Path library = Path.of(getClass().getProtectionDomain().getCodeSource().getLocation().toURI());
+            profile = ConformanceProfile.current();
             inputs = "SK009-v1\n" + run + "\n" + build + "\n" + fingerprint(build.resolve("classes"))
                     + "\n" + fingerprint(build.resolve("test-classes")) + "\n" + fingerprint(library) + "\n"
-                    + TestClasspath.fingerprint() + "\n";
+                    + TestClasspath.fingerprint() + "\n" + profile.binding();
         } catch (IOException | java.net.URISyntaxException e) {
             throw new IllegalStateException("Cannot bind Kernel test evidence", e);
         }

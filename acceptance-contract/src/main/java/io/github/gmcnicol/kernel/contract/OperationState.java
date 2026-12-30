@@ -39,7 +39,16 @@ final class OperationState {
     }
 
     void expect(Map<String, Integer> inserts, String... updates) {
+        expectChanges(inserts, "", updates);
+    }
+
+    void expectDiscard(String candidate) {
+        expectChanges(Map.of("kernel.typed_intent_audit", 2), "public." + candidate, "kernel.typed_intent");
+    }
+
+    private void expectChanges(Map<String, Integer> inserts, String deleted, String... updates) {
         var after = rows();
+        assertTrue(deleted.isEmpty() || before.containsKey(deleted), "SK009: missing discard target");
         assertTrue(before.keySet().equals(after.keySet()) && after.keySet().containsAll(inserts.keySet())
                 && after.keySet().containsAll(List.of(updates)), "SK009: unexpected storage targets");
         for (var entry : before.entrySet()) {
@@ -47,8 +56,9 @@ final class OperationState {
             var added = new ArrayList<>(after.get(table));
             int removed = 0;
             for (var row : entry.getValue()) if (!added.remove(row)) removed++;
-            assertTrue(removed == (List.of(updates).contains(table) ? 1 : 0)
-                    && added.size() == removed + inserts.getOrDefault(table, 0), "SK009: unexpected durable effects");
+            int replacements = List.of(updates).contains(table) ? 1 : 0;
+            assertTrue(removed == replacements + (deleted.equals(table) ? 1 : 0)
+                    && added.size() == replacements + inserts.getOrDefault(table, 0), "SK009: unexpected durable effects");
         }
     }
 }

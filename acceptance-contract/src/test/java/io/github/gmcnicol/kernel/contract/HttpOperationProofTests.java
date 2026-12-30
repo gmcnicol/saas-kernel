@@ -49,7 +49,7 @@ class HttpOperationProofTests {
     @Test void aMatchingStatusOrIdentityCannotReplaceTheExpectedActorAndExactBody() {
         var offer = UUID.randomUUID();
         var scenario = new Scenario(null, null, null, null, null, null, null, null, null,
-                id -> List.of("offer:" + id), null, null, null);
+                id -> List.of("offer:" + id), null, null, null, null);
         HttpOperationProof.checkActor("owner", "owner");
         assertThrows(Violation.class, () -> HttpOperationProof.checkActor("owner", "other"));
         HttpOperationProof.checkBody(("offer:" + offer).getBytes(UTF_8), scenario, offer);

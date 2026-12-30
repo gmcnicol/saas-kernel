@@ -10,6 +10,7 @@ import sys
 import xml.etree.ElementTree as ET
 from zipfile import BadZipFile
 
+from conformance_cases import review_environment
 from release import (CONTRACT, GROUP, LEGACY_ARTIFACTS, ROOT, ReleaseError, artifacts, digest,
                      external_directory, read_file, require, verify)
 
@@ -60,10 +61,11 @@ def check_resolved(repository, receipt, coordinates):
 
 
 def maven(application, repository, *options, **kwargs):
+    env = review_environment(dict(os.environ), 'remodelled', '-Dkernel.conformance=true' in options)
     return subprocess.run([str(ROOT / 'mvnw'), '--batch-mode', '--no-transfer-progress',
                            '--settings', str(repository.parent / 'settings.xml'), '-f', str(application / 'pom.xml'),
                            f'-Dmaven.repo.local={repository}', '-Dstyle.color=never', *options, 'clean', 'verify'],
-                          cwd=application, env=dict(os.environ, MAVEN_BASEDIR=str(application),
+                          cwd=application, env=dict(env, MAVEN_BASEDIR=str(application),
                                                     MAVEN_SKIP_RC='true', MAVEN_ARGS=''), **kwargs)
 
 

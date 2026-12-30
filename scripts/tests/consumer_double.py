@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 import uuid
 
-from conformance_cases import CASES, REQUIRED_DETAILS
+from conformance_cases import CASES, REQUIRED_DETAILS, review
 
 parser = argparse.ArgumentParser()
 for option in ('--repository', '--stage', '--output'):
@@ -47,14 +47,28 @@ for name, (status, rule, tests) in CASES.items():
                   'module': f'io.github.gmcnicol:{module}:jar:{version}'}
         for artifact in ('saas-kernel-taxi-generator', 'saas-kernel', 'saas-kernel-acceptance-contract'):
             fields[artifact] = record['files'][f'{artifact}-{version}.jar']
+        folder, pin = review(name)
+        identity = dict(line.split('=', 1) for line in (folder / 'approval.properties').read_text().splitlines())
+        fields.update({'profile.' + k: v for k, v in identity.items()})
+        fields.update({'profile.id': identity['profile'], 'profile.approval': pin, 'profile.claim': 'engineering-fixture-only', 'application': 'jar',
+                       'test-classpath': 'classpath', 'semantic-index': 'index'})
+        if scenario == 'wrong-profile':
+            fields['profile.approval'] = '0' * 64
         if scenario == 'wrong-jar':
             fields['saas-kernel'] = '0' * 64
         if rule:
             fields['diagnostic'] = 'BUILD FAILURE' if scenario == 'generic' else detail
         else:
-            fields.update({'verified-cases': 1, 'verified-case.0': 'WorkflowTest#passed', 'operation-proof.version': 1})
+            fields.update({'verified-cases': 1, 'verified-case.0': 'WorkflowTest#passed', 'operation-proof.version': 2})
             for i in range(6 if name == 'extra-proven' else 4):
-                fields[f'operation-proof.{i}.case'] = f'operation-{i}'
+                prefix = f'operation-proof.{i}.'
+                for key in ('module', 'run', 'application', 'test-classpath', 'semantic-index', 'profile.id',
+                            'profile.version', 'profile.sha256', 'profile.approval', 'profile.provenance'):
+                    fields[prefix + key] = fields[key]
+                fields[prefix + 'mode'] = 'accept-worker' if i < 2 else 'present'
+                fields[prefix + 'expected'] = 'anonymous'
+                fields[prefix + 'observed'] = '' if scenario == 'missing-checkpoint' else 'anonymous'
+                fields[prefix + 'case'] = f'operation-{i}'
                 fields[f'operation-proof.{i}.outcome'] = 'unverified' if scenario == 'partial-operation' else 'passed'
         data = ''.join(f'{k}={v}\n' for k, v in fields.items()).replace(':', r'\:').encode()
         (directory / 'result.properties').write_bytes(data)

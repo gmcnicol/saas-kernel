@@ -15,6 +15,7 @@ public interface AuthorisedDisclosureContract<P> {
     record Fixture<P>(ReadRequest<P> request, ReadSource<P> source, Consumer<Change> change, String json) {}
     AuthorisedDisclosures disclosures();
     Fixture<P> disclosureFixture();
+    org.springframework.jdbc.core.JdbcTemplate disclosureDatabase();
     void advanceDisclosureClock(long seconds);
     void inDisclosureTransaction(Runnable work);
     default AuthorisedDisclosures.Formatter<P> json() {
@@ -358,6 +359,43 @@ public interface AuthorisedDisclosureContract<P> {
                 .isExactlyInstanceOf(AuthorisationDeniedException.class).hasMessage("Authorisation denied").hasNoCause();
         assertThat(providerContexts).containsExactly(f.json());
         assertThat(delivered).isEmpty();
+    }
+
+    @ContractListener.Cases({"file", "jul", "queue", "worker"})
+    @org.junit.jupiter.api.TestFactory default java.util.stream.Stream<org.junit.jupiter.api.DynamicTest> boundedDestinations() {
+        return java.util.stream.Stream.of("file", "jul", "queue", "worker").map(destination ->
+                org.junit.jupiter.api.DynamicTest.dynamicTest(destination, () -> {
+                    for (String change : List.of("purpose", "tenant", "actor", "source", "revoked", "expired")) {
+                        var f = disclosureFixture();
+                        var request = f.request();
+                        var first = disclosures().prepare(request, f.source(), "presentation", Duration.ofSeconds(30));
+                        var output = new ArrayList<DisclosureBytes>();
+                        disclosures().send(first, request, "presentation", f.source(), json(), output::add);
+                        assertThat(output.size() == 1 && text(output.getFirst()).equals(f.json())).isTrue();
+                        try (var target = new DisclosureDestination(destination)) {
+                            var before = new OperationState(disclosureDatabase());
+                            target.denied(() -> disclosures().send(first, request, destination, f.source(), json(), target));
+                            before.expect(Map.of());
+                            var release = disclosures().prepare(request, f.source(), destination, Duration.ofSeconds(30));
+                            var current = new ReadRequest<>(change.equals("tenant") ? request.tenantId() + "-other" : request.tenantId(),
+                                    change.equals("actor") ? new Principal(request.principal().type(), "other") : request.principal(),
+                                    request.scope(), request.type(), request.fields(), request.bundleId(), request.bundleChecksum(), request.limits());
+                            Runnable send = () -> disclosures().send(release, request, destination, f.source(), json(), target);
+                            target.deliver(send, f.json());
+                            before.expect(Map.of());
+                            switch (change) {
+                                case "source" -> f.change().accept(Change.VALUE);
+                                case "revoked" -> f.change().accept(Change.REVOKE);
+                                case "expired" -> advanceDisclosureClock(31);
+                            }
+                            var afterChange = new OperationState(disclosureDatabase());
+                            target.denied(() -> disclosures().send(release, current,
+                                    change.equals("purpose") ? "other" : destination, f.source(), json(), target));
+                            afterChange.expect(Map.of());
+                            assertThat(output.size()).isOne();
+                        }
+                    }
+                }));
     }
 
     @Test default void delayedWorkerRetryRechecksTheOriginalLineageBeforeAnySecondEffect() {

@@ -72,6 +72,8 @@ final class ContractProof {
             String inputs = "SK009-v1\n" + runId + "\n" + build.toRealPath() + "\n" + fingerprint(build.resolve("classes"))
                     + "\n" + fingerprint(tests) + "\n" + fingerprint(library) + "\n";
             if (report.containsKey("test-classpath")) inputs += report.getProperty("test-classpath") + "\n";
+            if (report.containsKey("profile.approval"))
+                inputs += report.getProperty("profile.approval") + "\n" + report.getProperty("profile.sha256") + "\n";
             for (String test : expected.keySet()) {
                 Path file = directory.resolve(test + ".sha256");
                 String digest = HexFormat.of().formatHex(sha256().digest((inputs + events.get(test)).getBytes(UTF_8)));
@@ -81,7 +83,11 @@ final class ContractProof {
                             + test + context);
                 }
             }
-            operations.values().forEach(items -> items.forEach(item -> report.setProperty(item.key() + "outcome", "passed")));
+            operations.values().forEach(items -> items.forEach(item -> {
+                // The listener digest above matched the ordered checkpoints emitted by this dispatch.
+                report.setProperty(item.key() + "observed", item.evidence().substring(item.evidence().lastIndexOf('|') + 1));
+                report.setProperty(item.key() + "outcome", "passed");
+            }));
             return expected.entrySet().stream().flatMap(suite -> suite.getValue().keySet().stream()
                     .map(name -> suite.getKey() + "#" + name)).toList();
         } catch (IOException | RuntimeException e) {

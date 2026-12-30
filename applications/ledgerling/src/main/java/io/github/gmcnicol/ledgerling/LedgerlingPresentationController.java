@@ -80,6 +80,11 @@ final class LedgerlingPresentationController {
         return ResponseEntity.status(403).build();
     }
 
+    @org.springframework.web.bind.annotation.ExceptionHandler(io.github.gmcnicol.kernel.application.IntentConflictException.class)
+    ResponseEntity<Void> conflict() {
+        return ResponseEntity.status(409).build();
+    }
+
     private static Caller caller(Authentication authentication) {
         if (authentication == null || !authentication.isAuthenticated()) {
             throw new AccessDeniedException("Authenticated caller required");

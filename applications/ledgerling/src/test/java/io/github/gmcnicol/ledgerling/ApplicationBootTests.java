@@ -7,6 +7,7 @@ import io.github.gmcnicol.kernel.application.ActionType;
 import io.github.gmcnicol.kernel.application.Principal;
 import io.github.gmcnicol.kernel.application.RetryableIntentException;
 import io.github.gmcnicol.kernel.semanticpack.TypedIntentHandler;
+import io.github.gmcnicol.kernel.semanticpack.TypedEventProjector;
 import java.util.List;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import org.springframework.context.ConfigurableApplicationContext;
@@ -105,6 +106,20 @@ class ApplicationBootTests implements HttpRouteContract {
     @MockitoSpyBean(name = "recordRecordsReceivedHandler") TypedIntentHandler<?, ?, ?> recordsHandler;
     @MockitoSpyBean(name = "startPreparationHandler") TypedIntentHandler<?, ?, ?> preparationHandler;
 
+    @MockitoSpyBean(name = "recordsReceivedProjector") TypedEventProjector<?, ?> recordsProjector;
+    @MockitoSpyBean(name = "preparationStartedProjector") TypedEventProjector<?, ?> preparationProjector;
+
+    @Override public Runnable failAfterProjection(ActionType<?, ?, ?> action) {
+        var reached = new java.util.concurrent.atomic.AtomicBoolean();
+        var projector = action == LedgerlingActions.RECORD_RECORDS_RECEIVED ? recordsProjector : preparationProjector;
+        org.mockito.Mockito.doAnswer(call -> {
+            call.callRealMethod();
+            reached.set(true);
+            throw new RetryableIntentException("after projection");
+        }).doCallRealMethod().when(projector).project(org.mockito.ArgumentMatchers.any());
+        return () -> assertThat(reached.get()).isTrue();
+    }
+
     @Override public ConfigurableApplicationContext application() { return context; }
     @Override public Dispatch takeDispatch() { return users.dispatches.remove(); }
     @Override public String otherActorId() { return "other-accountant"; }
@@ -153,6 +168,10 @@ class ApplicationBootTests implements HttpRouteContract {
                     records ? "receivedAt" : "confirmed", records ? received : "true"));
             request.header("Content-Type", "application/x-www-form-urlencoded").POST(HttpRequest.BodyPublishers.ofString(body));
         }
+        var candidate = new java.util.HashMap<String, Object>();
+        candidate.put("change_kind", records ? "RECORDS_RECEIVED" : "PREPARATION_STARTED");
+        candidate.put("received_at", records ? received : null);
+        candidate.put("confirmed", records ? null : true);
         return new Scenario(request.build(), tenant, new Principal("Staff", "accountant"), id, snapshot, offer, get ? null : intent,
                 "ledger_filing_projection", "ledger_filing_change",
                 offered -> get ? List.of(presentation(action, records, offered, "Open"),
@@ -178,7 +197,7 @@ class ApplicationBootTests implements HttpRouteContract {
                             """, Integer.class, tenant, id, intent, applied,
                             records ? "RECORDS_RECEIVED" : "PREPARATION_STARTED",
                             records ? received : null, records ? null : true)).isOne();
-                });
+                }, new ExpectedState(Map.of(records ? "records_outstanding" : "preparation_started", !records), candidate));
     }
 
     private static String presentation(ActionType<?, ?, ?> action, boolean records, UUID offer, String heading) {

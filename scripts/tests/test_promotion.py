@@ -17,6 +17,7 @@ class PromotionFixture(RepositoryTest):
         self.assertTrue((ROOT / 'scripts/promote.py').is_file(), 'A promotion interface is required; main must not rebuild')
         for name in ('release.py', 'promote.py', 'qualification.py', 'conformance_cases.py'):
             self.write('scripts/' + name, (ROOT / 'scripts' / name).read_bytes())
+        shutil.copytree(ROOT / 'qualification/profiles', self.root / 'qualification/profiles')
         self.write('scripts/test-conformance.py', (ROOT / 'scripts/tests/consumer_double.py').read_bytes())
         base = self.commit()
         self.write('README.md', 'the reviewed candidate\n')
