@@ -68,7 +68,8 @@ record ProfileInputs(String approval, String profile) {
                 report.setProperty("profile.schema", profile.getProperty("schema"));
                 if ("2".equals(profile.getProperty("schema"))) {
                     for (String key : profile.stringPropertyNames()) {
-                        if (key.startsWith("scope.") || key.startsWith("operations.") || key.startsWith("events."))
+                        if (key.startsWith("scope.") || key.startsWith("operations.") || key.startsWith("events.")
+                                || key.startsWith("history."))
                             report.setProperty("profile." + key, profile.getProperty(key));
                     }
                 } else report.setProperty("profile.projection", profile.getProperty("projection"));

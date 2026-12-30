@@ -4,6 +4,8 @@ from pathlib import Path
 
 # These synthetic pins belong to the external test driver, never the candidate Maven module.
 PROFILES = {
+    'filing-alias/1.0': '1e39e2d127886a91e5e882a0f27c688db5e02428d548b014e6d3172cc28ddd94',
+    'workflows/1.2': '04e1ff22deb35d97e320b2473e092814d9ffa6fcbe28f7e1b10729dc6fe1b437',
     'workflows/1.0': '9ce3288ab939097b418821fcb84a020846bbf9fe6f2268d3e2796657035d7cf6',
     'workflows/1.1': '4da20ba31fd318543e4eb76761f7a7bbe26809e69ce09312bea0eeafd7eb93d5',
     'filing/1.0': 'c50eb925f9740167cc9cba229cb505348a1757bad3b0ed45867301268f722e7a',
@@ -22,8 +24,10 @@ def review(name):
         key = 'crm/1.0'
     elif name in ('greenfield', 'profile-before-parcel'):
         key = 'workflows/1.0'
-    elif name in ('multi-workflow', 'multi-unproved', 'multi-cross-scope'):
-        key = 'workflows/1.1'
+    elif name in ('extra-route', 'extra-proven'):
+        key = 'filing-alias/1.0'
+    elif name in ('multi-workflow', 'multi-unproved', 'multi-cross-scope', 'history-tamper'):
+        key = 'workflows/1.2'
     elif name == 'profile-upgrade':
         key = 'filing/1.1'
     else:
@@ -32,7 +36,8 @@ def review(name):
 
 
 def review_environment(env, name, enabled):
-    for key in ('KERNEL_CONFORMANCE_REVIEW', 'KERNEL_CONFORMANCE_APPROVAL_SHA256', 'KERNEL_CONFORMANCE_FIXTURE_SHA256'):
+    for key in ('KERNEL_CONFORMANCE_REVIEW', 'KERNEL_CONFORMANCE_APPROVAL_SHA256',
+                'KERNEL_CONFORMANCE_FIXTURE_SHA256', 'KERNEL_CONFORMANCE_ADMISSION_RUN'):
         env.pop(key, None)
     if enabled and name != 'profile-missing':
         path, pin = review(name)
@@ -53,6 +58,7 @@ CASES = {
     'profile-upgrade': ('pass', '', ENABLED),
     'greenfield': ('pass', '', ENABLED),
     'multi-workflow': ('pass', '', ENABLED),
+    'history-tamper': ('rejected', 'SK007', ENABLED - 1),
     'multi-unproved': ('fail', 'SK009', ENABLED),
     'multi-cross-scope': ('fail', 'SK002', ENABLED),
     'profile-before-parcel': ('rejected', 'SK007', 0),
@@ -81,6 +87,7 @@ CASES = {
     'migration-tamper': ('rejected', 'SK007', ENABLED - 1),
 }
 REQUIRED_DETAILS = {
+    'history-tamper': ('invalid historical rows for V1', 'restore the pinned synthetic predecessor'),
     'multi-cross-scope': ('packProjector', 'writes ledger_filing_change', 'PROJECTOR', 'isolate the canonical mutation'),
     'multi-unproved': ('mismatched JUnit evidence', 'ShippingActions.ship', 'accept-worker'),
     'profile-before-parcel': ('profile=workflows', 'observed=ca79e6af', 'independently pinned profile'),

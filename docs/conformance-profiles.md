@@ -1,6 +1,6 @@
 # Conformance profiles
 
-[ADR 0007](adr/0007-independent-conformance-profiles.md) is proposed. A profile is an expectation, not an implementation, a second semantic model or evidence of a pass. The examples under [qualification/profiles](../qualification/profiles/) are **synthetic review fixtures only**. They are outside all three Maven artefacts. No Design Authority approval is represented by those files or a green fixture run.
+[ADR 0007](adr/0007-independent-conformance-profiles.md) is accepted for architecture only. A profile is an expectation, not an implementation, a second semantic model or evidence of a pass. The examples under [qualification/profiles](../qualification/profiles/) are **synthetic review fixtures only**. They are outside all three Maven artefacts. No Design Authority approval is represented by those files or a green fixture run.
 
 ## Operator procedure
 
@@ -18,11 +18,28 @@ mvn -o clean verify -Dkernel.conformance=true \
 4. Require successful Maven verification and inspect `target/kernel-conformance/result.properties`. Compare `profile.*` with the independently selected pair and current approval. Check the module, run, tested inputs, final JAR, route/Action/mode cases and their checkpoints. Retain the original pair, approval provenance, source revision and receipt together. Reject `engineering-fixture-only` for Application acceptance. Omitted/false need neither review nor producer pins and give no verdict.
 5. For changes, retain the old bytes and propose a new version. Review updated Taxi identities, migration SHA-256 and Flyway checksums, predecessor set, scope and lifecycle evidence together. Replace the active operator pin only after independent approval. Repeat the entire qualification; old listener results cannot fill gaps. For rollback, restore a still-valid reviewed combination, not a previous report. Expire or withdraw pins in the independent channel. Refresh the offline pin set before release decisions.
 
-### Proposed admission check (#108)
+### Protected admission check (#108)
 
-Use an existing Design Authority-controlled review checkout, not an Application branch or a new service. The independent reviewer maintains the active approval digest per Application there. Withdrawal removes that digest or replaces it with a newly reviewed one. The operator authenticates and refreshes the checkout before **each** admission, then supplies the selected read-only pair and pin to the offline runner. Reconfirm the same active pin before accepting the result. If currency cannot be established, defer admission; a disconnected build may still produce evidence.
+Run [admit_application.py](../scripts/admit_application.py) and its sibling modules from an independently installed, reviewed Kernel checkout, **not** the Application or its PR. The proposed custodian is the Design Authority or its independently appointed release operator. The Authority must still name that custodian, approve the review repository and demonstrate its write protections, authenticated refresh, withdrawal procedure and isolated runner. This repository provides the check, not a trusted deployment, active pin or approval.
 
-The protected launcher must come from outside the candidate checkout. Start with a clean output directory, no inherited review variables and independently selected producer identities. Run the enabled command above. Require a successful current report with `profile.claim=application`, `profile.purpose=application`, the selected approval digest, matching Application, profile bytes, provenance and an unexpired review. A synthetic regression may exercise this check but must never supply an admission pin. No protected launcher or active review channel is provisioned by this document.
+The custodian selects one immutable control directory outside the workspace. Mount it read-only. It contains:
+
+- `review/`: the exact two files below, with `purpose=application`.
+- `producers.properties`: the three producer artifact IDs as keys and independently verified JAR SHA-256 values, one per line.
+- `selection.properties`: exactly `module=groupId:artifactId:jar:version`, `authority`, `provenance`, `approval` (SHA-256 of approval.properties) and `producers` (SHA-256 of producers.properties). Use one unescaped ASCII key=value per line. Record the SHA-256 of these exact selection bytes in the independently authenticated active set for that module.
+
+```sh
+python3 /protected/kernel/scripts/admit_application.py \
+  --app /work/fresh-application --module example:workflow:jar:1.0.0 \
+  --control /protected/selected --check /protected/check-current \
+  --maven /opt/maven/bin/mvn --repository /work/offline-repository
+```
+
+The protected executable receives the module and a fresh nonce as separate arguments. It must authenticate and refresh the Authority's current decision independently, then return exactly `<nonce> <active-selection-sha256>\n` and exit zero. It must not derive the answer from the proposed selection or a candidate-controlled checkout. Remove the active entry on withdrawal. Return nonzero on withdrawal, ambiguity or unavailable currency. The nonce correlates the reply; it does not authenticate the custodian. A cached file alone cannot establish freshness. No registry or network service is required by Maven.
+
+The launcher checks currency before and after offline `clean verify`. It rejects existing output, supplies a fresh run ID, excludes inherited Maven/review overrides and checks validity again at completion. It reconciles the report with the packaged JAR, producer identities, approved profile, operations, lifecycle and disclosure cases. Keep the source revision, control bytes, authenticated active-set revision, original report, JAR and successful JSON result together. A result applies only to that run and those bytes; it is not a signature or permission to deploy. Treat any nonzero exit as no admission.
+
+Use a disposable worker with trusted Java, Maven, settings, dependencies, clock, HOME and test adapters. Deny the build write access to the launcher, authority, current-check executable and evidence destination. Keep custodian credentials outside the worker. The script does not create an OS sandbox. [exercise_admission.py](../scripts/tests/exercise_admission.py) rehearses the protocol with a temporary synthetic authority, using `--maven`, `--repository` and `--identities` from an offline engineering stage. It prints no admission result. Never install its test double as a custodian.
 
 ## Files and validation (schema 1)
 
@@ -70,9 +87,13 @@ The storage adapter supplies all samples and `scope(sample)`; the first sample u
 
 Actions in one scope can share history. Distinct scopes can share an additional relation only with identical access. The verifier compares its contents and the other scopes' tables across lifecycle checkpoints. Cross-scope writable history, competing owners and additional grants do not qualify. A single workflow data adapter must read each reviewed state and history, with one scoped save/discard pair per history. Each projector can update only its Event's scope.
 
-Schema 2 covers greenfield installations, not legacy conversion. Require `cutover=none` and `predecessors=none` for V1. Later versions list all earlier migration versions explicitly. Replay each predecessor, seed existing projections, apply remaining migrations, compare the seeded rows and catalogue, restart and exercise all workflows. This is not a populated historical Intent chain; schema 1 separately verifies that conversion. Neither path proves authenticated export, product erasure or downstream deletion.
+Schema 2 uses `cutover=none`, with `predecessors=none` only for V1. Later versions require every earlier migration number and one `history.<number>=<fixture-sha256> <previous-pack-sha256> <previous-policy-sha256>` per predecessor. Supply the corresponding synthetic `src/test/resources/history-v<number>.tsv` (at most 1 MiB). Each line names one permitted projection, history or Kernel chain table, a tab and a JSON array of its rows. Never supply live customer data or SQL. Only the reviewed table set is accepted.
 
-**Evolution controls.** `greenfield` (1.0) starts with Filing. `multi-workflow` (1.1) adds V2, Parcel, a two-component shipping input and ordered packing and sending Events. Both scopes share the private `ledger_record` relation. The same producer JARs verify both versions. `profile-before-parcel` must reject the old approval at generation. `multi-unproved` keeps working storage and omits only the shipping dispatch proof. `multi-cross-scope` adds a packing projector write to Filing history on an unexercised branch. Passing JUnit suites alone must not qualify either change.
+[HistoricalStorage](../acceptance-contract/src/main/java/io/github/gmcnicol/kernel/contract/HistoricalStorage.java) restores these rows on the migrated predecessor. It checks each pre-existing Action's offer, snapshot, Intent, audit sequence and applicable Event references. Compare all populated tables across migration and restart, excluding Flyway metadata checked separately. Only the operational deployment row changes on restart; it must match the clean installation. The adapter requires the previous pack to have changed: old pending work must go stale without Events, discard its input and allow a new authorised offer. Check applied history, discarded inputs, selective erasure and surviving references, then exercise both current workflows. Other recovery semantics or predecessors not representable by these rows need a new reviewed adapter. Schema 1 retains its separate legacy conversion checks.
+
+The [V1 capture](../scripts/tests/capture_predecessor.py) runs the disposable greenfield consumer with the real Kernel, one pending, one succeeded and one stale Intent per Filing Action. It takes `--repository`, `--identities` and a new `--output` path. Capture creates a proposal, not a trusted pin. UUIDs and timestamps vary. Independently review the new data and historical inputs before approving a new profile version. Qualification restores [the fixed snapshot](../scripts/conformance/history-v1.tsv); it does not regenerate its expected data. `history-tamper` changes only that input and must fail SK007. Workflows 1.1 remains historical evidence, not an eligible substitute for 1.2.
+
+**Evolution controls.** `greenfield` (1.0) starts with Filing. `multi-workflow` (1.2) adds V2, Parcel, a two-component shipping input and ordered packing and sending Events. Both scopes share the private `ledger_record` relation. The same producer JARs verify both versions. `profile-before-parcel` must reject the old approval at generation. `multi-unproved` keeps working storage and omits only the shipping dispatch proof. `multi-cross-scope` adds a packing projector write to Filing history on an unexercised branch. Passing JUnit suites alone must not qualify either change.
 
 ## Trust boundary
 

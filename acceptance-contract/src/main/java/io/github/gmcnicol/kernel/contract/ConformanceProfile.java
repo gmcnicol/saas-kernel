@@ -77,6 +77,10 @@ record ConformanceProfile(Properties pins, String binding) {
                 match(context + " cutover", "none", p.getProperty("cutover"));
                 if (!versions.getFirst().equals("1") || !(versions.size() == 1 ? prior.equals(List.of("none"))
                         : prior.equals(versions.subList(0, versions.size() - 1)))) throw new IllegalArgumentException();
+                for (String version : versions.subList(0, versions.size() - 1)) {
+                    if (!p.getProperty("history." + version, "").matches("[0-9a-f]{64}( [0-9a-f]{64}){2}"))
+                        throw invalid(context, "pinned history for V" + version, "missing-or-invalid");
+                }
                 var relations = new HashSet<String>();
                 var additional = new java.util.HashMap<String, String>();
                 for (String key : p.stringPropertyNames()) {

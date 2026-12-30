@@ -77,6 +77,7 @@ final class StorageReview {
             List<io.github.gmcnicol.kernel.application.ActionType<?, ?, ?>> actions, java.util.Set<String> indexed) {
         var reviewed = new HashSet<>(pins.stringPropertyNames());
         reviewed.removeIf(key -> !key.contains("."));
+        if (profile.scoped()) predecessors().forEach(v -> reviewed.remove("history." + v));
         assertEquals(actions.size(), samples.size(), "SK005 require a lifecycle case per bound Action");
         for (var action : actions) {
             var matches = samples.stream().filter(s -> s.payload().actionType() == action).toList();

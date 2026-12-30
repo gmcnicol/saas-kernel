@@ -76,7 +76,11 @@ public final class ConformanceMojo extends AbstractMojo {
     }
 
     static void generated(MavenProject project, String basePackage, byte[] index) throws IOException {
-        String run = UUID.randomUUID().toString();
+        String run = System.getenv("KERNEL_CONFORMANCE_ADMISSION_RUN");
+        if (run == null) run = UUID.randomUUID().toString();
+        else if (!run.matches("[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
+                || System.getenv("KERNEL_CONFORMANCE_APPROVAL_SHA256") == null)
+            throw new IOException("SK007: require a fresh admission invocation and Application review");
         project.getProperties().setProperty(RUN, run);
         project.setContextValue(INDEX, new Generation(basePackage, index, run, PackageCheck.sha256(pluginFile()),
                 ProfileInputs.check(project, index, null)));

@@ -119,6 +119,7 @@ def workflows(app, shipping):
         replace(http, "from flyway_application_schema_history where version = '2'",
                 "from flyway_application_schema_history where script = 'V1__filing.sql'")
         return
+    shutil.copyfile(fixtures / 'history-v1.tsv', app / 'src/test/resources/history-v1.tsv')
     shutil.copyfile(fixtures / 'V2__parcel.sql', migrations / 'V2__parcel.sql')
     with (resources / 'semantic-pack/schema.taxi').open('a') as schema:
         schema.write((fixtures / 'parcel.taxi').read_text())
@@ -192,8 +193,11 @@ action "typed/v1/io.github.gmcnicol.ledgerling.ShippingActions.ship" appliesTo {
 
 
 def mutate(app, name):
-    if name in ('greenfield', 'multi-workflow', 'multi-unproved', 'multi-cross-scope', 'profile-before-parcel'):
+    if name in ('greenfield', 'multi-workflow', 'multi-unproved', 'multi-cross-scope', 'profile-before-parcel', 'history-tamper'):
         workflows(app, name != 'greenfield')
+        if name == 'history-tamper':
+            with (app / 'src/test/resources/history-v1.tsv').open('ab') as history:
+                history.write(b'\n')
         if name == 'multi-cross-scope':
             replace(app / JAVA / 'TypedLedgerlingSemanticConfiguration.java',
                     'return ShippingActions.SHIP.bindProjector(ParcelPacked.TYPE, transition -> {',

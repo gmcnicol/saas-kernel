@@ -437,8 +437,16 @@ public interface AuthorisedDisclosureContract<P> {
             secondary.grant(request, "export", until);
             clock.advanceSeconds(1);
             second.denied(retry);
+            var replaced = secondary.prepare(request, "export");
+            second.denied(() -> secondary.send(replaced, request, "export", (views, output) -> {
+                json().format(views, output);
+                secondary.grant(request, "export", until);
+            }));
             var renewed = secondary.prepare(request, "export");
-            clock.advanceSeconds(9);
+            second.denied(() -> secondary.send(renewed, request, "export", (views, output) -> {
+                json().format(views, output);
+                clock.advanceSeconds(9);
+            }));
             second.denied(() -> secondary.send(renewed, request, "export", json()));
             second.denied(() -> secondary.prepare(request, "export"));
             first.expectIdle(1);

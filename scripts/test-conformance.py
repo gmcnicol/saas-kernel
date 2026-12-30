@@ -344,7 +344,7 @@ def rejected(name, target, log, details):
     if name == 'missing-goal':
         require('SK009: bind' in log and 'conformance to verify' in log, 'Missing binding was not diagnosed')
         return 'SK009: bind generate to generate-sources and conformance to verify once each'
-    suite = 'StorageLifecycleTests' if name in ('migration-tamper', 'second-owner') else 'ApplicationBootTests'
+    suite = 'StorageLifecycleTests' if name in ('migration-tamper', 'history-tamper', 'second-owner') else 'ApplicationBootTests'
     report = target / 'surefire-reports' / f'TEST-{GROUP}.ledgerling.{suite}.xml'
     root = ET.parse(report).getroot()
     failed, = root.findall('testcase[failure]')

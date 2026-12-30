@@ -149,27 +149,74 @@ public interface StorageLifecycleContract {
     private void greenfieldUpgrade(JdbcTemplate db, StorageReview review, String version, Map<String, String> schema) {
         StorageUpgrade.application(db, version);
         StorageUpgrade.kernel(db, "latest");
-        var existing = new java.util.HashMap<String, String>();
-        for (var sample : samples()) {
-            String table = scope(sample).projection();
-            if (existing.containsKey(table) || !db.queryForObject("SELECT to_regclass(?) IS NOT NULL", Boolean.class, table))
-                continue;
-            seed(db, sample, "previous", "prior");
-            existing.put(table, db.queryForObject("SELECT to_jsonb(t)::text FROM " + table + " t WHERE tenant_id='previous'", String.class));
-        }
-        assertFalse(existing.isEmpty(), "SK007 no populated predecessor scope at V" + version);
+        var chains = HistoricalStorage.restore(db, this, version);
+        var previous = HistoricalStorage.contents(db);
+        // Startup registers the current pack. Compare that one operational row with the clean install.
+        var deployment = HistoricalStorage.deployment(database());
         StorageUpgrade.application(db, "latest");
         review.migrations(db, scope().migrationChecksums());
         StorageSchema.verify(schema, StorageSchema.observe(db));
-        existing.forEach((table, row) -> assertTrue(row.equals(db.queryForObject(
-                "SELECT to_jsonb(t)::text FROM " + table + " t WHERE tenant_id='previous'", String.class)),
-                "SK007 changed predecessor projection at public." + table));
+        HistoricalStorage.verify(db, previous, "at V" + version);
         StorageUpgrade.restart(db, this, application -> {
             review.storageOnly(application.storageRoutes());
+            previous.put("kernel.application_semantic_deployment", deployment);
+            HistoricalStorage.verify(db, previous, "on restart");
+            application.recover(db, chains);
             application.exercise(db, false);
             application.exercise(db, true);
             StorageSchema.verify(schema, StorageSchema.observe(db));
         });
+    }
+
+    private void recover(JdbcTemplate db, List<HistoricalStorage.Chain> chains) {
+        var pending = new java.util.HashMap<UUID, HistoricalStorage.Chain>();
+        for (var chain : chains) {
+            Boolean applied = switch (chain.status()) {
+                case "PENDING" -> {
+                    pending.put(chain.id(), chain);
+                    yield false;
+                }
+                case "SUCCEEDED" -> true;
+                default -> null;
+            };
+            history(db, chain.sample(), chain.tenant(), chain.id(), applied);
+        }
+        // The historical pack was replaced. Never rebind its pending work to the new authority.
+        var now = db.queryForObject("SELECT max(accepted_at) FROM kernel.typed_intent", java.sql.Timestamp.class)
+                .toInstant().plusSeconds(60);
+        while (!pending.isEmpty()) {
+            var before = new OperationState(db);
+            var result = kernel().processNext(now).orElseThrow();
+            var chain = pending.remove(result.id());
+            assertNotNull(chain, "SK007 recovery claimed unrelated work");
+            assertEquals(IntentStatus.STALE, result.status());
+            assertEquals(io.github.gmcnicol.kernel.application.IntentFailureReason.STATE_OR_SEMANTIC_STALE,
+                    result.failureReason().orElseThrow());
+            before.expectDiscard(scope(chain.sample()).history());
+            history(db, chain.sample(), chain.tenant(), chain.id(), null);
+            assertTrue(kernel().findIntentEvents(chain.tenant(), chain.id()).isEmpty());
+        }
+        for (var chain : chains) {
+            var sample = chain.sample();
+            var tenant = chain.tenant();
+            UUID id = chain.id();
+            if (chain.status().equals("PENDING")) {
+                var fresh = offer(sample, tenant, "prior");
+                id = UUID.randomUUID();
+                assertEquals(IntentStatus.PENDING, kernel().accept(fresh, id, sample.payload()).status());
+                var result = kernel().processNext(Instant.now().plusSeconds(60)).orElseThrow();
+                assertEquals(id, result.id());
+                assertEquals(IntentStatus.SUCCEEDED, result.status());
+            }
+            boolean succeeded = !chain.status().equals("STALE");
+            history(db, sample, tenant, id, succeeded ? Boolean.TRUE : null);
+            erase(db, sample, tenant, "prior");
+            history(db, sample, tenant, id, null);
+            if (succeeded) StorageUpgrade.references(db, id, sample, tenant, "recovery");
+            if (!chain.status().equals("SUCCEEDED")) assertEquals("STALE",
+                    db.queryForObject("SELECT status FROM kernel.typed_intent WHERE tenant_id=? AND id=?",
+                            String.class, tenant, chain.id()), "SK007 discarded input resurrected");
+        }
     }
 
     @Test

@@ -44,57 +44,84 @@ def check_report(name, case, data, record, seen):
                         ('application', 'purpose', 'authority', 'version', 'provenance', 'from', 'until')),
                 'Wrong profile or approval: ' + name)
     if case['status'] == 'pass':
-        operations = {'extra-proven': 6, 'multi-workflow': 5}.get(name, 4)
-        scoped = identity['schema'] == '2'
-        pending = set()
-        if scoped:
-            pins = properties(profile)
-            require(report['profile.schema'] == '2' and report['profile.predecessors'] == pins['predecessors'],
-                    'Wrong workflow profile: ' + name)
-            pending = {(route, key.removeprefix('operations.')) for key, value in pins.items()
-                       if key.startswith('operations.') for route in value.split(',')}
-            exact = {'caller-proof.' + action: pins['owner.' + action].split('|')[0] + '|' + pins['events.' + action]
-                     + '|caller-exact|transaction,actor,rollback,commit,receipts,replay,conflict,erasure'
-                     for _, action in pending}
-            require(exact == {k: v for k, v in report.items() if k.startswith('caller-proof.')},
-                    'Missing or mismatched exact execution: ' + name)
-        modes = []
-        for i in range(operations):
-            prefix = f'operation-proof.{i}.'
-            modes.append(report[prefix + 'mode'])
-            if scoped:
-                parts = report[prefix + 'case'].split('|')
-                require(len(parts) == 13 and (parts[0], parts[3]) in pending, 'Unreviewed workflow operation: ' + name)
-                route, action = parts[0], parts[3]
-                pending.remove((route, action))
-                scope = pins['owner.' + action].split('|')[0]
-                worker = route.startswith('POST ')
-                tables = pins['scope.' + scope].split(',')[:2 if worker else 1]
-                require(report[prefix + 'scope'] == scope == parts[4].split('@')[0]
-                        and parts[2] == modes[-1] == ('accept-worker' if worker else 'present')
-                        and [event.split('@')[0] for event in parts[6].split(',')] == pins['events.' + action].split(',')
-                        and report[prefix + 'target'] == parts[12] == '[' + ', '.join(sorted(tables)) + ']'
-                        and report[prefix + 'destination'] == ('HTTP:text/event-stream' if worker else 'HTTP:text/html'),
-                        'Mismatched workflow operation: ' + name)
-            require(report[prefix + 'observed'] == report[prefix + 'expected'] != ''
-                    and modes[-1] in ('accept-worker', 'present')
-                    and all(report[prefix + field] == report[field] for field in
-                            ('module', 'run', 'application', 'test-classpath', 'semantic-index', 'profile.id',
-                             'profile.version', 'profile.sha256', 'profile.approval', 'profile.provenance')),
-                    'Mismatched operation inputs or checkpoints: ' + name)
-        require(not pending and modes.count('accept-worker') == (3 if name == 'multi-workflow' else 2)
-                and report['operation-proof.version'] == '2'
-                and {key for key in report if key.endswith('.outcome')} ==
-                {f'operation-proof.{i}.outcome' for i in range(operations)}
-                and all(report[f'operation-proof.{i}.outcome'] == 'passed' for i in range(operations))
-                and len({report[f'operation-proof.{i}.case'] for i in range(operations)}) == operations,
-                'Missing operation proof: ' + name)
-        count = int(report['verified-cases'])
-        require('diagnostic' not in report and 0 < count <= len(report)
-                and len({report[f'verified-case.{i}'] for i in range(count)}) == count, 'Incomplete proof: ' + name)
+        check_operations(name, report, properties(profile))
     else:
         diagnostic = report['diagnostic']
         require(case['detail'] == diagnostic and case['rule'] + ':' in diagnostic, 'Wrong rejection: ' + name)
+
+
+def check_operations(name, report, pins):
+    scoped = pins['schema'] == '2'
+    for key in ('schema', 'predecessors', 'lifecycle', 'export', 'erasure', 'downstream'):
+        require(report['profile.' + key] == pins[key], 'Wrong lifecycle scope: ' + name)
+    require(report['authorisation.checksum'] == pins['policy'] and report['semantic-index'] == pins['index']
+            and re.fullmatch('[0-9a-f]{64}', report['semantic-pack.checksum']), 'Wrong semantic inputs: ' + name)
+    routes = [route.rsplit(' ', 1) for route in pins['routes'].split(',')]
+    handlers = dict(routes)
+    require(len(handlers) == len(routes), 'Ambiguous handler: ' + name)
+    exact = {}
+    if scoped:
+        pairs = [(route, key.removeprefix('operations.')) for key, value in pins.items()
+                 if key.startswith('operations.') for route in value.split(',')]
+        exact = {'caller-proof.' + action: pins['owner.' + action].split('|')[0] + '|' + pins['events.' + action]
+                 + '|caller-exact|transaction,actor,rollback,commit,receipts,replay,conflict,erasure'
+                 for _, action in pairs}
+        for key, value in pins.items():
+            if key.startswith(('history.', 'scope.', 'operations.', 'events.')):
+                require(report['profile.' + key] == value, 'Wrong workflow profile: ' + name)
+    else:
+        pairs = [(route, action) for route in handlers for action in pins if '.' in action]
+    pending = set(pairs)
+    require(pending and len(pending) == len(pairs) and {route for route, _ in pending} == handlers.keys()
+            and {action for route, action in pending if route.startswith('POST ')} == {action for _, action in pending},
+            'Missing or ambiguous reviewed operations: ' + name)
+    require(exact == {k: v for k, v in report.items() if k.startswith('caller-proof.')},
+            'Missing or mismatched exact execution: ' + name)
+    require(report['operation-proof.version'] == '2'
+            and {key.split('.')[1] for key in report if key.startswith('operation-proof.')} ==
+            {'version', *map(str, range(len(pairs)))}
+            and {key for key in report if key.endswith('.outcome')} ==
+            {f'operation-proof.{i}.outcome' for i in range(len(pairs))},
+            'Missing or extra operation proof: ' + name)
+    for i in range(len(pairs)):
+        prefix = f'operation-proof.{i}.'
+        parts = report[prefix + 'case'].split('|')
+        require(len(parts) == 13 and all(parts) and (parts[0], parts[3]) in pending, 'Unreviewed operation: ' + name)
+        route, action = parts[0], parts[3]
+        pending.remove((route, action))
+        scope = pins['owner.' + action].split('|')[0] if scoped else pins['projection']
+        worker = route.startswith('POST ')
+        tables = pins['scope.' + scope if scoped else 'scope'].split(',')[:2 if worker else 1]
+        events = [event.split('@')[0] for event in parts[6].split(',')]
+        if scoped:
+            require(report[prefix + 'scope'] == scope and events == pins['events.' + action].split(','),
+                    'Mismatched workflow scope or Events: ' + name)
+        require(parts[1].split('(')[0] == handlers[route] and parts[4].split('@')[0] == scope
+                and parts[2] == report[prefix + 'mode'] == ('accept-worker' if worker else 'present')
+                and parts[10:12] == [report['semantic-pack.checksum'], report['authorisation.checksum']]
+                and report[prefix + 'target'] == parts[12] == '[' + ', '.join(sorted(tables)) + ']'
+                and report[prefix + 'destination'] == ('HTTP:text/event-stream' if worker else 'HTTP:text/html')
+                and all(report[prefix + role] for role in ('APPLICABILITY', 'HANDLER', 'PROJECTOR')),
+                'Mismatched operation: ' + name)
+        checkpoints = ('anonymous,tenant,actor,tenant-only,changed-authority,stale-source,stale-retry,'
+                       'obsolete-authority-retry,exact-output,no-extra-effects,replay,conflict,live-lease,reclaim,'
+                       'projection-rollback,retry,commit,audit,idempotent' if worker else
+                       'anonymous,tenant,actor,stale-pack,stale-source,exact-output,no-extra-effects,fresh-bound-offer')
+        require(report[prefix + 'observed'] == report[prefix + 'expected'] == checkpoints
+                and report[prefix + 'outcome'] == 'passed'
+                and all(report[prefix + field] == report[field] for field in
+                        ('module', 'run', 'application', 'test-classpath', 'semantic-index', 'profile.id',
+                         'profile.version', 'profile.sha256', 'profile.approval', 'profile.provenance')),
+                'Mismatched operation inputs or checkpoints: ' + name)
+    count = int(report['verified-cases'])
+    require('diagnostic' not in report and 0 < count <= len(report), 'Incomplete proof: ' + name)
+    cases = {report[f'verified-case.{i}'].replace(r'\#', '#') for i in range(count)}
+    required = {'cleanInstallAndSupportedPredecessorsMatchReviewedStorage', 'storageOnlyLifecycleHasNoUnverifiedEndpoint',
+                'promotesPendingInputAndRetainsOnlyReferencesAfterErasure', 'staleInputIsRemovedWithoutHistory',
+                'delayedWorkerRetryRechecksTheOriginalLineageBeforeAnySecondEffect',
+                *(f'boundedDestinations()[{i}]' for i in range(1, 5))}
+    require(len(cases) == count and required <= {case.partition('#')[2] for case in cases},
+            'Incomplete lifecycle or disclosure evidence: ' + name)
 
 
 def evidence(directory, stage, record, build, invocation=None):
@@ -125,11 +152,17 @@ def evidence(directory, stage, record, build, invocation=None):
         # Do not retain Maven logs, POMs, raw test reports or arbitrary harness output.
         allowed = {'exit-code', 'cases.txt', 'result.properties', 'fixture.patch'}
         retained = {}
-        if name in ('baseline', 'remodelled', 'profile-upgrade', 'greenfield', 'multi-workflow', 'crm'):
+        if name in ('baseline', 'remodelled', 'profile-upgrade', 'greenfield', 'multi-workflow', 'extra-proven', 'crm'):
             folder, _ = review(name)
             for key in ('approval.properties', 'profile.properties'):
                 retained[key] = read_file(folder / key, MAX_METADATA)
                 allowed.add(key)
+        if name == 'multi-workflow':
+            history = read_file(ROOT / 'scripts/conformance/history-v1.tsv', MAX_METADATA)
+            require(digest(history) == properties(retained['profile.properties'])['history.1'].split()[0],
+                    'Wrong synthetic historical rows')
+            retained['history-v1.tsv'] = history
+            allowed.add('history-v1.tsv')
         present = {p.name for p in path.iterdir()}
         require(invocation or present <= allowed, 'Unexpected retained evidence')
         data = {key: read_file(path / key, MAX_METADATA) for key in present & allowed}
