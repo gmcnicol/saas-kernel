@@ -19,6 +19,17 @@ final class OperationInventory {
     static final String SPRING = "org/springframework/";
     static final String BEAN = "L" + SPRING + "context/annotation/Bean;";
 
+    static final Map<String, String> LIFECYCLE = Map.ofEntries(
+            Map.entry(SPRING + "boot/ApplicationRunner", "run"),
+            Map.entry(SPRING + "boot/CommandLineRunner", "run"),
+            Map.entry(SPRING + "context/ApplicationListener", "onApplicationEvent"),
+            Map.entry(SPRING + "beans/factory/InitializingBean", "afterPropertiesSet"),
+            Map.entry(SPRING + "beans/factory/DisposableBean", "destroy"),
+            Map.entry(SPRING + "beans/factory/SmartInitializingSingleton", "afterSingletonsInstantiated"),
+            Map.entry(SPRING + "context/Lifecycle", "start"),
+            Map.entry(SPRING + "context/ApplicationContextInitializer", "initialize"),
+            Map.entry(SPRING + "scheduling/annotation/SchedulingConfigurer", "configureTasks"));
+
     record Method(String owner, String name, String desc) {
         String display() { return owner.replace('/', '.') + "." + name; }
         String result() { return Type.getReturnType(desc).getInternalName(); }
@@ -128,12 +139,13 @@ final class OperationInventory {
             for (String annotation : annotations(declaration.visibleAnnotations)) {
                 if (route(annotation)) routes.add(id);
                 if (annotation.equals(BEAN)) beans.add(id);
-                if (job(annotation)) jobs.add(id);
+                // Injection invokes a method on an existing bean; it does not register a dependency by itself.
+                if (job(annotation) || annotation.matches(".*/(Autowired|Inject|Resource);")) jobs.add(id);
             }
         }
-        if (id.name.equals("run") && (is(id.owner, "java/lang/Runnable") || is(id.owner, SPRING + "boot/ApplicationRunner")
-                || is(id.owner, SPRING + "boot/CommandLineRunner")) || id.name.equals("onApplicationEvent")
-                && is(id.owner, SPRING + "context/ApplicationListener")) jobs.add(id);
+        if (id.name.equals("run") && is(id.owner, "java/lang/Runnable")
+                || id.name.equals("call") && is(id.owner, "java/util/concurrent/Callable")
+                || ancestors(id.owner).stream().anyMatch(type -> id.name.equals(LIFECYCLE.get(type)))) jobs.add(id);
         if ((method.access & ACC_NATIVE) != 0) {
             violations.add("SK006: " + id.display() + path(id)
                     + " native operation; supply an inspected Java implementation");
@@ -192,7 +204,13 @@ final class OperationInventory {
     private List<Method> implementations(Method target, boolean virtual) {
         if (!classes.containsKey(target.owner)) return List.of();
         if (!virtual || methods.containsKey(target) && privateMethod(target)) {
-            return methods.containsKey(target) ? List.of(target) : List.of();
+            // javac can name a subclass at an inherited invokestatic/invokespecial site.
+            for (String owner : ancestors(target.owner)) {
+                var id = new Method(owner, target.name, target.desc);
+                if (methods.containsKey(id)) return List.of(id);
+                if (target.name.equals("<init>")) break;
+            }
+            return List.of();
         }
         var found = new LinkedHashSet<Method>();
         for (String owner : classes.keySet()) {
@@ -201,8 +219,8 @@ final class OperationInventory {
                 var id = new Method(ancestor, target.name, target.desc);
                 var method = methods.get(id);
                 if (method != null && (method.access & ACC_ABSTRACT) == 0) {
+                    // A default interface method is not proof that there is no superclass implementation.
                     found.add(id);
-                    break;
                 }
             }
         }
@@ -232,7 +250,9 @@ final class OperationInventory {
         if (call.instance() && call.inputs.getFirst().stream().allMatch(n -> n instanceof InvokeDynamicInsnNode
                 && calls.containsKey(n) && !calls.get(n).implementations.isEmpty())) return false;
         var declaration = methods.get(call.target);
-        return dependencies.containsKey(call.target.owner) && call.implementations.isEmpty()
+        return (dependencies.containsKey(call.target.owner)
+                || classes.containsKey(call.target.owner) && call.instruction.getOpcode() == INVOKESTATIC)
+                && call.implementations.isEmpty()
                 || call.implementations.stream().anyMatch(impl -> (methods.get(impl).access & ACC_NATIVE) != 0)
                 || declaration != null && (declaration.access & ACC_NATIVE) != 0
                 || call.implementations.isEmpty() && ancestors(call.target.owner).stream().anyMatch(owner -> {

@@ -117,6 +117,50 @@ class ContractProofTests {
         assertTrue(failure.getMessage().contains("live registrations"));
     }
 
+    @Test void completeNewProofCannotBeReplacedWithTheOldRouteModeBindingOrPolicy() throws Exception {
+        fixture("""
+                @io.github.gmcnicol.kernel.contract.HttpRouteContract.Covers({"GET /records", "GET /second"})
+                class RoutesTests implements io.github.gmcnicol.kernel.contract.HttpRouteContract {}
+                """);
+        Files.writeString(report.resolveSibling("TEST-RoutesTests.xml"), xml.replace("ConsumerTests", "RoutesTests")
+                .replace("tests=\"3\"", "tests=\"1\"").replace("replay", "checkRoutes")
+                .replaceAll("(?m)^.*name=\"access.*$", ""));
+        var index = new java.util.Properties();
+        var app = OperationProofTests.controller(work, index,
+                "@GetMapping(\"/second\") Object second() { return kernel.present(null,null,null,null,null); }");
+        var result = new java.util.Properties();
+        result.setProperty("semantic-pack.checksum", "pack");
+        result.setProperty("authorisation.checksum", "policy");
+        result.setProperty("operation.0.roles", "readState:fixture");
+        result.setProperty("operation.0.target", "records");
+        var required = new java.util.HashSet<>(REQUIRED);
+        required.add("HttpRouteContract");
+        required.addAll(app.protectedRoutes());
+        String mapping = app.httpRegistrations().toString();
+        var operations = OperationProof.required(app, index, result);
+        String first = operations.get("GET /records").getFirst().evidence();
+        String second = operations.get("GET /second").getFirst().evidence();
+        var proof = evidence.resolveSibling("RoutesTests.sha256");
+        String prefix = "RoutesTests\tio.github.gmcnicol.kernel.contract.HttpRouteContract#checkRoutes\tmethod\t" + mapping;
+        String success = "\tSUCCESSFUL\n";
+        String pair = List.of(first, second).toString();
+        record(proof, prefix + pair + success);
+        assertEquals(4, ContractProof.verifiedCases(library, tests, build, start, required, "current", mapping,
+                app, index, result).size());
+        assertEquals("passed", result.getProperty("operation-proof.1.outcome"));
+        for (String wrong : List.of(List.of(first).toString(), List.of(first, first).toString(),
+                List.of(second, first).toString(), pair.replace("|present|", "|accept-worker|"),
+                pair.replace("Controller.handler", "Controller.replacement"), pair.replace("|policy|", "|old|"),
+                pair.replace("demo.Book@2", "demo.Book@1"), pair.replace("[records]", "[other]"))) {
+            assertNotEquals(pair, wrong);
+            record(proof, prefix + wrong + success);
+            var failure = assertThrows(MojoFailureException.class, () -> ContractProof.verifiedCases(library, tests,
+                    build, start, required, "current", mapping, app, index, result));
+            assertTrue(failure.getMessage().contains("GET /second") && failure.getMessage().contains("records"));
+            assertEquals("unverified", result.getProperty("operation-proof.1.outcome"));
+        }
+    }
+
     @Test void unchangedFamilyCannotSatisfyAnotherOperationOrMode() throws Exception {
         fixture("""
                 @io.github.gmcnicol.kernel.contract.HttpRouteContract.Covers("GET /records")
@@ -130,11 +174,14 @@ class ContractProofTests {
                 .contains("registry[present|Action.one, present|Action.two]"));
 
         var more = new java.util.HashSet<>(required);
-        more.add("HTTP:POST /jobs");
+        // The independent operation inventory remains mandatory even if a caller drops a family declaration.
         var job = new OperationProof.Required("2.", "POST /jobs Jobs.enqueue:32", "accept-worker|Action.one");
         var failure = assertThrows(MojoFailureException.class, () -> ContractCases.expected(library, tests, build,
                 more, "registry", Map.of("GET /records", cases, "POST /jobs", List.of(job))));
         assertTrue(failure.getMessage().contains("SK009: missing operation proof for POST /jobs Jobs.enqueue:32"));
+        more.add("HTTP:POST /jobs");
+        assertThrows(MojoFailureException.class, () -> ContractCases.expected(library, tests, build,
+                more, "registry", Map.of("GET /records", cases, "POST /jobs", List.of(job))));
     }
 
     @Test void reconcilesEveryOrderedJupiterChildAndTheFactoryOutcome() throws Exception {
@@ -142,6 +189,7 @@ class ContractProofTests {
         assertEquals(3, verify());
         for (String events : List.of(EVENTS.replace("#1:allow", "#1:deny"), EVENTS.replace("#2:deny", "#1:allow"),
                 EVENTS.replace("SUCCESSFUL", "ABORTED"), EVENTS.replace("BaseContract", "RouteContract"),
+                EVENTS.replaceAll("(?m)^.*dynamic-test.*\\n", ""), EVENTS.replace("SUCCESSFUL", "SKIPPED"),
                 EVENTS.replace("test-factory\t\tSUCCESSFUL", "test-factory\t\tFAILED"), EVENTS + EVENTS)) {
             record(evidence, events);
             rejected();
@@ -154,6 +202,9 @@ class ContractProofTests {
         fixture("");
         for (String broken : List.of("<testsuite>", xml.replace("current", "old"), xml.replace("user.dir", "elsewhere"),
                 xml.replace("[2]", "[1]"), xml.replace("[2]", "[3]"),
+                xml.replace("properties>", "unrelated>"),
+                xml.replace("tests=\"3\"", "tests=\"4\"").replace("</testsuite>",
+                        "<testcase classname=\"ConsumerTests\" name=\"pass\"><failure/></testcase></testsuite>"),
                 xml.replace("[2]", "[0]").replace("[1]", "[2]").replace("[0]", "[1]"),
                 xml.replace("tests=\"3\"", "tests=\"2\"").replace("<testcase classname=\"ConsumerTests\" name=\"access()[2]\"/>", ""),
                 xml.replace("replay\"/>", "replay\"><skipped/></testcase>"), xml.replace("failures=\"0\"", "failures=\"1\""))) {

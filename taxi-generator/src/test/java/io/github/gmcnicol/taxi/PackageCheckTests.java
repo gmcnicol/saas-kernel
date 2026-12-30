@@ -64,6 +64,65 @@ class PackageCheckTests {
         }
     }
 
+    @Test void matchingLibrarySetDoesNotExcuseSwappedBytesOrReorderedBootClasspath() throws Exception {
+        Path classes = Files.createDirectory(work.resolve("classes"));
+        var loader = Map.of(LAUNCHER, hash("launcher"));
+        var libraries = new LinkedHashMap<String, String>();
+        libraries.put("a.jar", hash("a"));
+        libraries.put("b.jar", hash("b"));
+        var contents = new LinkedHashMap<String, String>();
+        contents.put(LAUNCHER, "launcher");
+        contents.put(LIB + "a.jar", "a");
+        contents.put(LIB + "b.jar", "b");
+        contents.put("BOOT-INF/classpath.idx", "- \"BOOT-INF/lib/a.jar\"\n- \"BOOT-INF/lib/b.jar\"\n");
+        PackageCheck.compare(jar(contents), classes, libraries, loader);
+        contents.put(LIB + "a.jar", "b");
+        contents.put(LIB + "b.jar", "a");
+        reject(contents, classes, libraries, loader);
+        contents.put(LIB + "b.jar", "b");
+        contents.putLast(LIB + "a.jar", "a");
+        contents.put("BOOT-INF/classpath.idx", "- \"BOOT-INF/lib/b.jar\"\n- \"BOOT-INF/lib/a.jar\"\n");
+        reject(contents, classes, libraries, loader);
+    }
+
+    @Test void reducedProbeComparesNestedJarAndApplicationResourceIndependently() throws Exception {
+        Path classes = Files.createDirectory(work.resolve("classes"));
+        Files.writeString(classes.resolve("resource"), "tested");
+        byte[] original = Files.readAllBytes(jar(Map.of("driver/data", "tested")));
+        byte[] changed = Files.readAllBytes(jar(Map.of("driver/data", "changed")));
+        var libraries = Map.of("driver.jar", PackageCheck.sha256(new java.io.ByteArrayInputStream(original)));
+        var loader = Map.of(LAUNCHER, hash("launcher"));
+        PackageCheck.compare(probe(original, "tested"), classes, libraries, loader);
+        var dependency = assertThrows(MojoFailureException.class,
+                () -> PackageCheck.compare(probe(changed, "tested"), classes, libraries, loader));
+        assertTrue(dependency.getMessage().startsWith("SK008:"));
+        assertTrue(dependency.getMessage().contains("driver.jar expected=" + libraries.get("driver.jar") + " actual="));
+        var resource = assertThrows(MojoFailureException.class,
+                () -> PackageCheck.compare(probe(original, "changed"), classes, libraries, loader));
+        assertTrue(resource.getMessage().startsWith("SK008:"));
+        assertTrue(resource.getMessage().contains("resource expected=" + hash("tested") + " actual="));
+    }
+
+    private Path probe(byte[] dependency, String resource) throws Exception {
+        var contents = new LinkedHashMap<String, byte[]>();
+        contents.put(LAUNCHER, "launcher".getBytes(UTF_8));
+        contents.put("BOOT-INF/classes/resource", resource.getBytes(UTF_8));
+        contents.put(LIB + "driver.jar", dependency);
+        contents.put("BOOT-INF/classpath.idx", "- \"BOOT-INF/lib/driver.jar\"\n".getBytes(UTF_8));
+        return archive(contents);
+    }
+
+    @Test void packagingMetadataAndDirectoriesCannotHideAnArchive() throws Exception {
+        Path classes = Files.createDirectory(work.resolve("classes"));
+        byte[] hidden = Files.readAllBytes(jar(Map.of("test/Only.class", "bytes")));
+        for (String path : new String[]{"META-INF/maven/group/module/pom.properties", "hidden/"}) {
+            Path jar = archive(Map.of(path, hidden));
+            var error = assertThrows(MojoFailureException.class, () -> PackageCheck.compare(jar, classes, Map.of(), Map.of()));
+            assertTrue(error.getMessage().startsWith("SK008:"));
+            assertTrue(error.getMessage().contains(path));
+        }
+    }
+
     @Test void bootToolsMustMatchThePackagingPluginsEmbeddedBytes() throws Exception {
         var nested = Files.readAllBytes(jar(Map.of(LAUNCHER, "launcher")));
         Path tools = work.resolve("loader-tools.jar");
@@ -105,11 +164,17 @@ class PackageCheckTests {
     }
 
     private Path jar(Map<String, String> contents) throws Exception {
+        var bytes = new LinkedHashMap<String, byte[]>();
+        contents.forEach((entry, value) -> bytes.put(entry, value.getBytes(UTF_8)));
+        return archive(bytes);
+    }
+
+    private Path archive(Map<String, byte[]> contents) throws Exception {
         Path jar = work.resolve("consumer.jar");
         try (var zip = new ZipOutputStream(Files.newOutputStream(jar))) {
             for (var entry : contents.entrySet()) {
                 var file = new ZipEntry(entry.getKey());
-                byte[] bytes = entry.getValue().getBytes(UTF_8);
+                byte[] bytes = entry.getValue();
                 var crc = new CRC32();
                 crc.update(bytes);
                 file.setMethod(ZipEntry.STORED);

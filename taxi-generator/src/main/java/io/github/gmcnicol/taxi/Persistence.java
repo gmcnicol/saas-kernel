@@ -159,6 +159,10 @@ final class Persistence {
     private void jdbc(Call call) {
         String name = call.target().name();
         String owner = call.target().owner();
+        if (name.equals("unwrap")) {
+            unresolved(call);
+            return;
+        }
         boolean client = owner.contains("/JdbcClient$");
         boolean query = name.startsWith("query") || name.equals("executeQuery") || client && name.matches("list|single|optional|stream|set");
         boolean execute = name.startsWith("execute") || name.matches("batchUpdate|update.*|insertRow|deleteRow|addBatch|call|prepareCall")
@@ -194,7 +198,7 @@ final class Persistence {
         var table = TABLE.matcher(text);
         String target = table.find() ? table.group(1) : "";
         String verb = text.split(" ", 2)[0];
-        if (text.contains(";") || text.contains("--") || text.contains("/*")
+        if (text.contains(";") || text.contains("--") || text.contains("/*") || text.contains("\"") || text.contains("$")
                 || write && (!Set.of("insert", "update", "delete").contains(verb) || target.isEmpty()
                         || !knownExpressions(text.substring(table.end())))
                 || !write && !readStatement(text) || name.equals("prepareCall") || name.equals("call")) {
@@ -221,7 +225,7 @@ final class Persistence {
 
     // SELECT can invoke an arbitrary routine. Only recognise known expressions; never infer purity from the verb.
     private static boolean readStatement(String sql) {
-        if (!sql.matches("(select|with|from) .+") || MUTATION.matcher(sql).find() || sql.contains(" into ")
+        if (!sql.matches("(select|with|from) .+") || MUTATION.matcher(sql).find() || sql.contains(" into ") || sql.contains("$")
                 || sql.contains(";") || sql.contains("--") || sql.contains("/*") || sql.contains("\"")) return false;
         return knownExpressions(sql);
     }

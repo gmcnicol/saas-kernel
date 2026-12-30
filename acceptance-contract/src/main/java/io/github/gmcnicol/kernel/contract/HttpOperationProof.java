@@ -59,38 +59,64 @@ final class HttpOperationProof {
         assertEquals(1, handlers.size(), "SK009: ambiguous dispatch");
         expectedHandler = handlers.getFirst().handler();
         deny(request, null, unchanged, enabled);
+        Observation alternate = null;
         if (enabled) {
             String tenant = app.otherTenantAuthorization();
             String actor = app.otherActorAuthorization();
             assertTrue(!tenant.isBlank() && !actor.isBlank() && !tenant.equals(actor)
                     && !credentials.contains(tenant) && !credentials.contains(actor), "SK009: use distinct test identities");
-            deny(request, tenant, unchanged, true);
+            assertNotEquals(app.otherActorId(), s.actor().id());
+            var tenantActor = deny(request, tenant, unchanged, true);
+            if (tenantActor == null || tenantActor.isBlank() || tenantActor.equals(s.actor().id())
+                    || tenantActor.equals(app.otherActorId())) throw new Violation("wrong cross-tenant actor");
             if (worker) {
-                deny(request, actor, unchanged, true);
+                checkActor(app.otherActorId(), deny(request, actor, unchanged, true));
+                // Isolate tenant denial: a mismatched actor alone would also reject the original request.
+                String bind = "update kernel.typed_action_offer set principal_id=? where id=? and principal_id=?";
+                assertEquals(1, db.update(bind, tenantActor, s.offer(), s.actor().id()));
+                try {
+                    checkActor(tenantActor, deny(request, tenant, new OperationState(db), true));
+                } finally {
+                    assertEquals(1, db.update(bind, s.actor().id(), s.offer(), tenantActor));
+                }
                 String checksum = db.queryForObject("select authorisation_bundle_checksum from kernel.typed_action_offer where id=?",
                         String.class, s.offer());
                 changeBundle(s, "0".repeat(64));
-                deny(request, credentials.getFirst(), new OperationState(db), true);
-                changeBundle(s, checksum);
+                try {
+                    checkActor(s.actor().id(), deny(request, credentials.getFirst(), new OperationState(db), true));
+                } finally {
+                    changeBundle(s, checksum);
+                }
             } else {
                 // Another permitted actor must receive a distinct offer bound to that actor.
-                assertNotEquals(app.otherActorId(), s.actor().id());
-                allowed(withCredentials(request, actor), s, action, app.otherActorId(), true);
+                alternate = allowed(withCredentials(request, actor), s, action, app.otherActorId(), true);
+                String pack = "update kernel.typed_evaluation_snapshot set semantic_pack_checksum=? where id=?";
+                assertEquals(1, db.update(pack, "0".repeat(64), s.snapshot()));
+                try {
+                    checkActor(s.actor().id(), deny(request, credentials.getFirst(), new OperationState(db), true));
+                } finally {
+                    assertEquals(1, db.update(pack, alternate.pack(), s.snapshot()));
+                }
             }
             s.staleSource().accept(true);
-            deny(request, credentials.getFirst(), new OperationState(db), true);
-            s.staleSource().accept(false);
+            try {
+                checkActor(s.actor().id(), deny(request, credentials.getFirst(), new OperationState(db), true));
+            } finally {
+                s.staleSource().accept(false);
+            }
         }
 
         var observation = allowed(request, s, action, s.actor().id(), enabled);
         if (!enabled) return "";
+        if (alternate != null && !observation.equals(alternate)) throw new Violation("inconsistent offer authority");
         var targets = new TreeSet<>(Set.of(s.projectionTable()));
         if (worker) {
             targets.add(s.candidateTable());
             var replay = new OperationState(db);
             var response = send(request);
             var dispatch = app.takeDispatch();
-            assertTrue(expectedHandler.equals(dispatch.handler()) && s.actor().id().equals(dispatch.actor()));
+            checkActor(s.actor().id(), dispatch.actor());
+            if (!expectedHandler.equals(dispatch.handler())) throw new Violation("wrong replay handler");
             headers(response, false);
             checkBody(response.body(), s, s.offer());
             replay.expect(Map.of());
@@ -122,23 +148,37 @@ final class HttpOperationProof {
 
     private record Observation(String handler, String pack, String bundle) {}
 
+    static void checkActor(String expected, String actual) {
+        if (!expected.equals(actual)) throw new Violation("wrong authenticated actor");
+    }
+
     private Observation allowed(HttpRequest request, Scenario s, ActionType<?, ?, ?> action, String actor, boolean enabled)
             throws Exception {
         boolean worker = request.method().equals("POST");
         var before = new OperationState(db);
+        var previous = worker ? List.<UUID>of() : db.queryForList(
+                "select id from kernel.typed_action_offer where evaluation_snapshot_id=?", UUID.class, s.snapshot());
+        if (worker && db.queryForObject("select count(*) from kernel.typed_intent where id=?", Integer.class, s.intent()) != 0) {
+            throw new Violation("pre-existing intent");
+        }
         var response = send(request);
         var dispatch = app.takeDispatch();
-        if (!actor.equals(dispatch.actor())) throw new Violation("wrong authenticated actor");
+        checkActor(actor, dispatch.actor());
         if (!expectedHandler.equals(dispatch.handler())) throw new Violation("wrong HTTP handler");
         before.expect(worker ? Map.of("kernel.typed_intent", 1, "kernel.typed_intent_audit", 1, "public." + s.candidateTable(), 1)
                 : Map.of("kernel.typed_action_offer", 1));
         var rows = db.queryForList("""
-                select id, semantic_pack_checksum, authorisation_bundle_checksum from kernel.typed_action_offer
-                where tenant_id=? and evaluation_snapshot_id=? and principal_type=? and principal_id=? and subject_id=?
-                and action_id=? and policy_id=? and payload_type=? and payload_contract_version=?
-                order by authorised_at desc limit 1
+                select o.id, o.semantic_pack_checksum, o.authorisation_bundle_checksum from kernel.typed_action_offer o
+                join kernel.typed_evaluation_snapshot e on e.id=o.evaluation_snapshot_id and e.tenant_id=o.tenant_id
+                  and e.subject_type=o.subject_type and e.subject_id=o.subject_id and e.state_version=o.state_version
+                  and e.state_checksum=o.state_checksum and e.semantic_pack_checksum=o.semantic_pack_checksum
+                where o.tenant_id=? and e.id=? and o.principal_type=? and o.principal_id=? and o.subject_id=?
+                  and o.action_id=? and o.policy_id=? and o.payload_type=? and o.payload_contract_version=?
+                  and e.projection_type=? and e.projection_contract_version=?
                 """, s.tenant(), s.snapshot(), s.actor().type(), actor, s.subject(), action.qualifiedName(),
-                action.qualifiedName() + ".applicability", action.candidateType().qualifiedName(), action.candidateType().contractVersion());
+                action.qualifiedName() + ".applicability", action.candidateType().qualifiedName(), action.candidateType().contractVersion(),
+                action.projectionType().qualifiedName(), action.projectionType().contractVersion()).stream()
+                .filter(row -> worker ? s.offer().equals(row.get("id")) : !previous.contains(row.get("id"))).toList();
         assertEquals(1, rows.size(), "SK009: wrong Action Offer or actor/tenant binding");
         var row = rows.getFirst();
         var offer = (UUID) row.get("id");
@@ -146,8 +186,11 @@ final class HttpOperationProof {
             assertEquals(s.offer(), offer);
             assertEquals(1, db.queryForObject("""
                     select count(*) from kernel.typed_intent where id=? and tenant_id=? and action_offer_id=?
-                    and subject_id=? and action_id=? and status='PENDING'
-                    """, Integer.class, s.intent(), s.tenant(), offer, s.subject(), action.qualifiedName()),
+                    and subject_id=? and action_id=? and status='PENDING' and attempt_count=0
+                    and projection_type=? and projection_contract_version=? and payload_type=? and payload_contract_version=?
+                    """, Integer.class, s.intent(), s.tenant(), offer, s.subject(), action.qualifiedName(),
+                    action.projectionType().qualifiedName(), action.projectionType().contractVersion(),
+                    action.candidateType().qualifiedName(), action.candidateType().contractVersion()),
                     "SK009: wrong pending intent");
             s.checkState().accept(false);
         }
@@ -157,7 +200,11 @@ final class HttpOperationProof {
                 (String) row.get("authorisation_bundle_checksum"));
     }
 
-    private static void checkBody(String body, Scenario scenario, UUID offer) {
+    static void checkBody(byte[] bytes, Scenario scenario, UUID offer) {
+        String body = new String(bytes, java.nio.charset.StandardCharsets.UTF_8);
+        if (!java.util.Arrays.equals(bytes, body.getBytes(java.nio.charset.StandardCharsets.UTF_8))) {
+            throw new Violation("invalid response encoding");
+        }
         UUID expected = scenario.intent() == null ? offer : scenario.intent();
         if (!body.contains(expected.toString())) throw new Violation("wrong response identity");
         for (String template : scenario.expectedBodies().apply(offer)) {
@@ -168,8 +215,8 @@ final class HttpOperationProof {
         throw new Violation("unexpected disclosure");
     }
 
-    private HttpResponse<String> send(HttpRequest request) throws Exception {
-        var response = client.send(request, HttpResponse.BodyHandlers.ofString());
+    private HttpResponse<byte[]> send(HttpRequest request) throws Exception {
+        var response = client.send(request, HttpResponse.BodyHandlers.ofByteArray());
         assertEquals(200, response.statusCode(), "SK009: expected successful request");
         return response;
     }
@@ -189,6 +236,7 @@ final class HttpOperationProof {
         var retry = new OperationState(db);
         var failed = kernel.processNext(now).orElseThrow();
         assertEquals(s.intent(), failed.id());
+        assertEquals(s.offer(), failed.actionOfferId());
         assertEquals(IntentStatus.RETRY_WAIT, failed.status(), "SK009: retry the reclaimed intent");
         retry.expect(Map.of("kernel.typed_intent_audit", 2), "kernel.typed_intent");
         var pending = new OperationState(db);
@@ -196,6 +244,7 @@ final class HttpOperationProof {
         pending.expect(Map.of());
         var completed = kernel.processNext(now.plusSeconds(61)).orElseThrow();
         assertEquals(s.intent(), completed.id());
+        assertEquals(s.offer(), completed.actionOfferId());
         assertEquals(IntentStatus.SUCCEEDED, completed.status(), "SK009: recover the same intent");
         pending.expect(Map.of("kernel.typed_intent_audit", 2, "kernel.typed_event", 1, "kernel.typed_projected_state", 1),
                 "kernel.typed_intent", "public." + s.candidateTable(), "public." + s.projectionTable());
@@ -204,6 +253,14 @@ final class HttpOperationProof {
         var event = action.eventTypes().getFirst();
         assertTrue(events.getFirst().eventType().equals(event.qualifiedName())
                 && events.getFirst().contractVersion() == event.contractVersion(), "SK009: wrong event");
+        assertEquals(List.of("PENDING", "CLAIMED", "CLAIMED", "RETRY_WAIT", "CLAIMED", "SUCCEEDED"),
+                db.queryForList("select to_status from kernel.typed_intent_audit where tenant_id=? and intent_id=? order by sequence",
+                        String.class, s.tenant(), s.intent()), "SK009: wrong worker history");
+        assertEquals(1, db.queryForObject("""
+                select count(*) from kernel.typed_intent where tenant_id=? and id=? and action_offer_id=?
+                and status='SUCCEEDED' and attempt_count=3 and lease_token is null and lease_until is null
+                and next_attempt_at is null and completed_at is not null
+                """, Integer.class, s.tenant(), s.intent(), s.offer()), "SK009: wrong committed intent");
         s.checkState().accept(true);
         var committed = new OperationState(db);
         assertTrue(kernel.processNext(now.plusSeconds(120)).isEmpty(), "SK009: duplicate worker execution");
@@ -216,21 +273,29 @@ final class HttpOperationProof {
         return builder.build();
     }
 
-    private void deny(HttpRequest request, String credentials, OperationState before, boolean enabled) throws Exception {
+    private String deny(HttpRequest request, String credentials, OperationState before, boolean enabled) throws Exception {
         var response = client.send(withCredentials(request, credentials), HttpResponse.BodyHandlers.ofByteArray());
         assertTrue(response.statusCode() == 403 || credentials == null && response.statusCode() == 401,
                 "SK009: expected denied HTTP request");
-        if (enabled) {
-            if (response.body().length != 0) throw new Violation("non-empty denial body");
-            headers(response, true);
-            if (credentials != null && !expectedHandler.equals(app.takeDispatch().handler())) {
-                throw new Violation("wrong denied HTTP handler");
-            }
-        }
+        if (enabled) checkDenial(response);
         before.expect(Map.of());
+        if (!enabled || credentials == null) return null;
+        var dispatch = app.takeDispatch();
+        if (!expectedHandler.equals(dispatch.handler())) throw new Violation("wrong denied HTTP handler");
+        return dispatch.actor();
+    }
+
+    static void checkDenial(HttpResponse<byte[]> response) {
+        if (response.body().length != 0) throw new Violation("non-empty denial body");
+        headers(response, true);
     }
 
     static void headers(HttpResponse<?> response, boolean denial) {
+        if (!denial) {
+            String media = response.request().method().equals("POST") ? "text/event-stream" : "text/html";
+            String type = response.headers().firstValue("content-type").orElse("");
+            if (!type.equals(media) && !type.equals(media + ";charset=UTF-8")) throw new Violation("wrong response media");
+        }
         response.headers().map().forEach((name, values) -> {
             String value = values.getFirst();
             boolean valid = switch (name) {

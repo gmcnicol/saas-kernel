@@ -101,13 +101,18 @@ final class ApplicationChecks {
             if (!Files.isRegularFile(classes.resolve(path))) inventory.violations.add("SK004: missing generated binding " + path);
         }
         for (var type : inventory.classes.values()) {
+            if (inventory.annotations(type.visibleAnnotations).contains("L" + SPRING + "context/annotation/ImportResource;")) {
+                inventory.violations.add("SK006: " + type.name.replace('/', '.') + " "
+                        + inventory.dependencies.getOrDefault(type.name, "")
+                        + " unresolved ImportResource registration; use inspected Java configuration");
+            }
             if ((type.access & (ACC_INTERFACE | ACC_ABSTRACT)) != 0) continue;
             if (FACTORIES.values().stream().anyMatch(slot -> inventory.is(type.name, slot))) {
                 inventory.violations.add("SK004: " + type.name.replace('/', '.')
                         + " implements a slot directly; register the generated descriptor binding");
             }
             if (BOUNDARIES.stream().anyMatch(api -> inventory.is(type.name, api))
-                    || inventory.is(type.name, FACTORY_BEAN) && protectedProduct(type.signature)) {
+                    || inventory.is(type.name, FACTORY_BEAN) && (type.signature == null || protectedProduct(type.signature))) {
                 inventory.violations.add("SK006: " + type.name.replace('/', '.')
                         + " replaces a protected boundary; inject the Kernel implementation");
             }
@@ -168,8 +173,9 @@ final class ApplicationChecks {
             if (slot && inventory.calls(bean).stream().noneMatch(this::factory)) {
                 inventory.violations.add("SK004: " + bean.display() + " unverified replacement; return a generated slot binding");
             }
-            if (BOUNDARIES.stream().anyMatch(api -> inventory.is(product, api)) || inventory.is(product, FACTORY_BEAN)
-                    && declaration.signature != null && protectedProduct(declaration.signature.substring(declaration.signature.indexOf(')') + 1))) {
+            if (BOUNDARIES.stream().anyMatch(api -> inventory.is(product, api)) || product.equals("java/lang/Object")
+                    || inventory.is(product, FACTORY_BEAN) && (declaration.signature == null
+                    || protectedProduct(declaration.signature.substring(declaration.signature.indexOf(')') + 1)))) {
                 inventory.violations.add("SK006: " + bean.display() + " supplies a replacement protected bean; inject the Kernel implementation");
             }
             if (indexed && Set.of(APP + "SemanticRegistry", PACK + "SemanticBindings").contains(product)) {
@@ -188,6 +194,10 @@ final class ApplicationChecks {
                     var key = annotation.values.get(i);
                     var value = annotation.values.get(i + 1);
                     if (Set.of("name", "value").contains(key) && value instanceof List<?> list) list.forEach(a -> aliases.add(a.toString()));
+                    if (Set.of("initMethod", "destroyMethod").contains(key) && value instanceof String hook && !hook.isBlank()) {
+                        inventory.violations.add("SK006: " + bean.display() + " unresolved " + key
+                                + " callback; use an inspected lifecycle method");
+                    }
                     if (slot && Set.of("autowireCandidate", "defaultCandidate").contains(key) && Boolean.FALSE.equals(value)) {
                         inventory.violations.add("SK006: " + bean.display() + " excludes its slot from injection; register an active binding");
                     }
@@ -219,22 +229,43 @@ final class ApplicationChecks {
             if (!seen.add(method)) continue;
             for (var call : inventory.calls(method)) {
                 pending.addAll(call.implementations());
-                if (persistence.effects.containsKey(call.instruction())
-                        && !inventory.dependencies.containsKey(call.target().owner())) continue;
+                boolean classified = persistence.effects.containsKey(call.instruction())
+                        && !inventory.dependencies.containsKey(call.target().owner());
                 String owner = call.target().owner();
                 boolean indirect = inventory.is(owner, SPRING + "beans/factory/ObjectProvider")
-                        || owner.equals("java/lang/Runnable") && call.target().name().equals("run")
-                        || owner.equals("java/util/concurrent/Callable") && call.target().name().equals("call")
-                        || owner.startsWith("java/util/function/");
+                        || inventory.is(owner, "java/lang/Runnable") && call.target().name().equals("run")
+                        || inventory.is(owner, "java/util/concurrent/Callable") && call.target().name().equals("call")
+                        || inventory.ancestors(owner).stream().anyMatch(api -> api.startsWith("java/util/function/"));
                 var dependency = inventory.dependencies.get(owner);
-                if (inventory.unresolved(call) || indirect && call.instance() && call.implementations().isEmpty() && call.inputs().getFirst().stream()
-                        .anyMatch(n -> !(n instanceof InvokeDynamicInsnNode))) {
+                if (!classified && inventory.unresolved(call) || opaqueCallback(call)
+                        || indirect && call.instance() && call.implementations().isEmpty()
+                        && call.inputs().getFirst().stream().anyMatch(n -> !(n instanceof InvokeDynamicInsnNode))) {
                     inventory.violations.add("SK006: " + call.site() + inventory.path(method)
                             + (dependency == null ? "" : " [" + dependency + "]")
                             + " unresolved protected dispatch; bind an inspected implementation");
                 }
             }
         }
+    }
+
+    // A library can execute a callback without an invokeinterface instruction in the caller.
+    private boolean opaqueCallback(Call call) {
+        if (call.reference() || !call.implementations().isEmpty()) return false;
+        var arguments = Type.getArgumentTypes(call.target().desc());
+        for (int i = 0; i < arguments.length; i++) {
+            String type = arguments[i].getInternalName();
+            if (!type.startsWith("java/util/function/") && !type.equals("java/lang/Runnable")
+                    && !type.equals("java/util/concurrent/Callable")
+                    && !type.equals(SPRING + "transaction/support/TransactionCallback")
+                    && !type.matches(SPRING + "jdbc/core/(RowMapper|ResultSetExtractor|RowCallbackHandler|PreparedStatementSetter)")) continue;
+            for (var value : call.argument(i)) {
+                if (value instanceof InvokeDynamicInsnNode && inventory.calls.containsKey(value)) continue;
+                if (value instanceof TypeInsnNode allocation && value.getOpcode() == NEW
+                        && inventory.classes.containsKey(allocation.desc)) continue;
+                return true;
+            }
+        }
+        return false;
     }
 
     private boolean factory(Call call) {
@@ -269,7 +300,8 @@ final class ApplicationChecks {
             inventory.violations.add(rule + ": " + call.site() + inventory.path(call.caller())
                     + " directly; use Kernel evaluation and execution");
         }
-        if (owner.equals(OFFER) && name.equals("<init>") || owner.equals(ACTION) && name.equals("<init>")
+        if (owner.equals(APP + "SemanticRegistry") && name.equals("generated")
+                || owner.equals(OFFER) && name.equals("<init>") || owner.equals(ACTION) && name.equals("<init>")
                 || owner.equals(APP + "TypedEvaluationSnapshot") && name.equals("applicableActions")) {
             inventory.violations.add("SK004: " + call.site() + " independently supplies eligibility; display authorised Action Offers");
         }
@@ -363,7 +395,8 @@ final class ApplicationChecks {
             case "DERIVATION" -> descriptor(receiver, "DERIVATION", "FACT");
             default -> action == null ? null : action.name();
         };
-        if (projector && (action == null || identity == null || !action.events().contains(identity))) {
+        if (projector && (action == null || identity == null || !action.events().contains(identity)
+                || indexed && (!slots.contains("HANDLER|" + action.name()) || !slots.contains("APPLICABILITY|" + action.name())))) {
             inventory.violations.add("SK004: " + call.site() + " projector does not match generated Action and Event");
             return;
         }
@@ -468,7 +501,8 @@ final class ApplicationChecks {
             var call = inventory.calls.get(use.getKey());
             if (call == null || !call.instance()) return false;
             var target = call.target();
-            if (!(target.owner().equals(SPRING + "jdbc/core/JdbcTemplate") && target.name().startsWith("query")
+            if (!(target.owner().equals(SPRING + "jdbc/core/JdbcTemplate")
+                    && target.name().matches("query|queryForObject|queryForList|queryForMap")
                     || target.owner().equals(SPRING + "transaction/support/TransactionTemplate")
                     && target.name().matches("execute|executeWithoutResult"))) return false;
         }

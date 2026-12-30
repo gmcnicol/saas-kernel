@@ -26,7 +26,11 @@ final class OperationProof {
             if (entries.isEmpty()) throw missing(call.site());
             for (var entry : entries) {
                 String site = entry.display() + " -> " + call.site();
-                if (!inventory.routes.contains(entry) || inventory.jobs.contains(entry)) throw missing(site);
+                if (!inventory.routes.contains(entry) || inventory.jobs.contains(entry) || inventory.beans.contains(entry)
+                        || call.reference() || !entry.equals(call.caller()) || !inventory.callers(entry).isEmpty()) {
+                    // A single live dispatch cannot prove alternative calls through a shared helper or callback.
+                    throw missing(site);
+                }
                 String route = RouteChecks.route(inventory, entry);
                 if (sites.put(route, call) != null) throw missing(route + " " + site);
             }
@@ -34,15 +38,20 @@ final class OperationProof {
 
         var versions = new TreeMap<String, String>();
         var actions = new TreeMap<String, String[]>();
+        var active = new TreeSet<String>();
         for (String key : index.stringPropertyNames()) {
             String[] fields = index.getProperty(key).split("\\|", -1);
             if (key.startsWith("type.")) versions.put(fields[0], fields[2]);
             if (key.startsWith("action.")) actions.put(fields[0], fields);
+            if (key.startsWith("slot.") && fields[0].equals("HANDLER")) active.add(fields[1]);
         }
         var factories = new TreeMap<String, String>();
+        var implementations = new TreeMap<String, String>();
         application.operationBindings().forEach((instruction, role) -> {
             var factory = inventory.calls.get(instruction).caller();
-            factories.put(role.kind() + ":" + role.identity(), factory.display() + factory.desc());
+            String key = role.kind() + ":" + role.identity();
+            factories.put(key, factory.display() + factory.desc());
+            implementations.put(key, role.implementation().display() + role.implementation().desc());
         });
         var mappings = sites.isEmpty() ? Map.<String, String>of() : application.httpRegistrations();
         var cases = new TreeMap<String, List<Required>>();
@@ -52,22 +61,26 @@ final class OperationProof {
             var call = entry.getValue();
             String site = route + " " + call.site();
             boolean worker = call.target().name().equals("accept") && route.startsWith("POST ")
-                    && org.objectweb.asm.Type.getArgumentTypes(call.target().desc()).length == 5;
-            boolean present = call.target().name().equals("present") && route.startsWith("GET ");
-            if (!inventory.is(call.target().owner(), APP + "Kernel") || !(worker || present)) throw missing(site);
-            for (var action : actions.values()) {
-                String name = action[0];
+                    && call.target().desc().equals("(Ljava/lang/String;L" + APP + "Principal;Ljava/util/UUID;Ljava/util/UUID;L"
+                            + APP + "TypedCandidatePayload;)L" + APP + "Intent;");
+            boolean present = call.target().name().equals("present") && route.startsWith("GET ")
+                    && call.target().desc().equals("(Ljava/lang/String;Ljava/util/UUID;L" + APP + "Principal;Ljava/time/Instant;L"
+                            + APP + "ProjectionType;)L" + APP + "TypedPresentationEnvelope;");
+            if (!call.target().owner().equals(APP + "Kernel") || !(worker || present)) throw missing(site);
+            for (String name : active) {
+                var action = actions.get(name);
                 String handler = factories.get("HANDLER:" + name);
-                if (handler == null) continue;
-                if (action[3].contains(",")) throw missing(site + " " + name);
+                if (action == null || handler == null || action[3].contains(",")) throw missing(site + " " + name);
                 String policy = factories.get("APPLICABILITY:" + name);
                 String projector = factories.get("PROJECTOR:" + action[3]);
                 if (policy == null || projector == null) throw missing(site + " " + name);
                 String key = "operation-proof." + number++ + ".";
                 String mode = worker ? "accept-worker" : "present";
                 String expected = "anonymous,tenant,actor,stale-source,exact-output,no-extra-effects,"
-                        + (worker ? "changed-authority,replay,live-lease,reclaim,retry,commit" : "bound-offer");
+                        + (worker ? "tenant-only,changed-authority,replay,live-lease,reclaim,retry,commit,audit" : "stale-pack,fresh-bound-offer");
                 var targets = targets(report, action[3], worker);
+                if (targets.isEmpty() || !report.containsKey("semantic-pack.checksum")
+                        || !report.containsKey("authorisation.checksum")) throw missing(site + " " + name + " inputs/targets");
                 String id = String.join("|", route, mappings.get(route), mode, name,
                         action[1] + "@" + versions.get(action[1]), action[2] + "@" + versions.get(action[2]),
                         action[3] + "@" + versions.get(action[3]), policy, handler, projector,
@@ -75,6 +88,11 @@ final class OperationProof {
                         targets.toString());
                 report.setProperty(key + "case", id);
                 report.setProperty(key + "site", site);
+                report.setProperty(key + "mode", mode);
+                report.setProperty(key + "target", targets.toString());
+                for (String role : List.of("APPLICABILITY:" + name, "HANDLER:" + name, "PROJECTOR:" + action[3])) {
+                    report.setProperty(key + role.substring(0, role.indexOf(':')), implementations.get(role));
+                }
                 report.setProperty(key + "expected", expected);
                 report.setProperty(key + "outcome", "unverified");
                 cases.computeIfAbsent(route, ignored -> new ArrayList<>()).add(
@@ -91,6 +109,7 @@ final class OperationProof {
             if (!key.startsWith("operation.") || !key.endsWith(".roles")) continue;
             String roles = report.getProperty(key);
             if (roles.startsWith("readState:") || worker && (roles.startsWith("saveCandidate:")
+                    || roles.startsWith("readCandidate:") || roles.startsWith("discardCandidate:")
                     || List.of(roles.split(",")).contains("PROJECTOR:" + event))) {
                 String table = report.getProperty(key.replace(".roles", ".target"));
                 if (!table.isEmpty()) tables.add(table);

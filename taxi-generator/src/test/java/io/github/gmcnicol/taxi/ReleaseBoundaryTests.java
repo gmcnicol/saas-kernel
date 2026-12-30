@@ -23,6 +23,9 @@ class ReleaseBoundaryTests {
             import java.util.concurrent.*;
             import java.nio.file.*;
             @java.lang.annotation.Retention(java.lang.annotation.RetentionPolicy.RUNTIME) @interface GetMapping {}
+            @java.lang.annotation.Retention(java.lang.annotation.RetentionPolicy.RUNTIME) @interface MessageMapping {}
+            @java.lang.annotation.Retention(java.lang.annotation.RetentionPolicy.RUNTIME) @interface SendTo {}
+            @java.lang.annotation.Retention(java.lang.annotation.RetentionPolicy.RUNTIME) @interface EventListener {}
             class View {
                 Logger log;
                 BlockingQueue<Object> queue;
@@ -34,6 +37,7 @@ class ReleaseBoundaryTests {
                 }
                 private void signal() { log.info("fixed"); }
                 private void relay() { signal(); }
+                private void guarded(long n) { if (n > 0) throw new IllegalArgumentException(); }
                 String flag;
                 private void mark() { flag = "fixed"; }
                 @GetMapping String view(Statement sql, AuthorisedReads reads, ReadRequest<String> request,
@@ -71,6 +75,43 @@ class ReleaseBoundaryTests {
                 "ResultSet.getLong", "Logger.info");
     }
 
+    @Test void mutableFormattingRemainsLocalUntilItReachesAnotherDestination() throws Exception {
+        String build = """
+                var joined = new StringJoiner(",");
+                joined.add(Long.toString(count(sql)));
+                var label = new StringBuilder();
+                label.append(one).append(count(sql));
+                """;
+        verify(build + "Collection<Object> local = new ArrayList<>(); local.add(count(sql));");
+        reject(build + "log.info(joined.toString());", "ResultSet.getLong", "Logger.info");
+        reject(build + "log.info(label.toString());", "ResultSet.getLong", "Logger.info");
+        reject("Collection<Object> delivery = queue; delivery.add(count(sql));", "ResultSet.getLong", "Collection.add");
+        reject("try { guarded(count(sql)); } catch (IllegalArgumentException e) { relay(); }",
+                "ResultSet.getLong", "Logger.info");
+    }
+
+    @Test void frameworkRepliesAndEventsAreReleasesEvenWithoutASendInstruction() throws Exception {
+        for (String annotation : new String[]{"@MessageMapping", "@SendTo", "@EventListener"}) {
+            String route = ROUTE.replace("@GetMapping", annotation);
+            verify(route.replace("return result;", "return one;"), "");
+            var message = assertThrows(MojoFailureException.class, () -> verify(route, "")).getMessage();
+            assertTrue(message.lines().anyMatch(line -> line.startsWith("SK003:") && line.contains("AuthorisedReads.many")
+                    && line.contains("View.view return") && line.contains("fresh release fence")), message);
+            assertFalse(message.contains("private_canary"));
+        }
+    }
+
+    @Test void aRetryOrQueuedReferenceCannotReuseASingleFence() throws Exception {
+        String send = """
+                service.send(prepared, request, "export", source,
+                    (views, out) -> out.write(views.size()), %s);
+                """;
+        verify(send.formatted("bytes -> first.write(bytes.copy())"));
+        reject(send.formatted("bytes -> { while (true) { try { first.write(bytes.copy()); break; }"
+                + " catch (java.io.IOException retry) { } } }"), "lambda$", "OutputStream.write");
+        reject(send.formatted("queue::add"), "AuthorisedDisclosures.send", "BlockingQueue.add");
+    }
+
     @Test void boundedFormattingAndSeparateFencesDoNotAuthoriseASecondTransfer() throws Exception {
         String send = """
                 service.send(prepared, request, "export", source,
@@ -95,8 +136,12 @@ class ReleaseBoundaryTests {
     }
 
     private void verify(String change) throws Exception {
+        verify(ROUTE, change);
+    }
+
+    private void verify(String route, String change) throws Exception {
         var classes = Files.createTempDirectory(work, "classes");
-        var source = Files.writeString(work.resolve("View.java"), ROUTE.formatted(change));
+        var source = Files.writeString(work.resolve("View.java"), route.formatted(change));
         assertEquals(0, ToolProvider.getSystemJavaCompiler().run(null, null, null, "-proc:none", "-d",
                 classes.toString(), source.toString()));
         new ApplicationChecks(new Properties(), "bindings").verify(classes);

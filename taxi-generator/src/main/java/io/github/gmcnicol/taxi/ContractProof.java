@@ -50,14 +50,22 @@ final class ContractProof {
             var operations = application == null ? Map.<String, List<OperationProof.Required>>of()
                     : OperationProof.required(application, index, report);
             var expected = ContractCases.expected(library, tests, build, required, mappings, operations);
-            var events = reports(expected, build, start, runId);
+            String sites = operations.values().stream().flatMap(List::stream).map(OperationProof.Required::site)
+                    .collect(java.util.stream.Collectors.joining("; "));
+            String context = sites.isEmpty() ? "" : " for " + sites;
+            Map<String, StringBuilder> events;
+            try {
+                events = reports(expected, build, start, runId);
+            } catch (MojoFailureException invalid) {
+                throw new MojoFailureException(invalid.getMessage() + context + "; rerun the required contracts");
+            }
             Path directory = build.resolve("kernel-conformance/proof").resolve(runId);
             if (!Files.isDirectory(directory, LinkOption.NOFOLLOW_LINKS)) {
-                throw new MojoFailureException("SK009: run the Kernel contract listener in this invocation");
+                throw new MojoFailureException("SK009: run the Kernel contract listener in this invocation" + context);
             }
             try (var files = Files.list(directory)) {
                 if (files.count() != expected.size()) {
-                    throw new MojoFailureException("SK009: incomplete or duplicate Kernel proof; run each contract suite once");
+                    throw new MojoFailureException("SK009: incomplete or duplicate Kernel proof; run each contract suite once" + context);
                 }
             }
             // Same framing as ContractListener. The test JVM cannot choose which outcomes are expected.
@@ -69,10 +77,8 @@ final class ContractProof {
                 String digest = HexFormat.of().formatHex(sha256().digest((inputs + events.get(test)).getBytes(UTF_8)));
                 if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS) || Files.size(file) != digest.length()
                         || Files.getLastModifiedTime(file).toInstant().isBefore(start) || !digest.equals(Files.readString(file))) {
-                    String sites = operations.values().stream().flatMap(List::stream).map(OperationProof.Required::site)
-                            .collect(java.util.stream.Collectors.joining("; "));
                     throw new MojoFailureException("SK009: stale or mismatched JUnit evidence; check live registrations and rerun "
-                            + test + (sites.isEmpty() ? "" : " for " + sites));
+                            + test + context);
                 }
             }
             operations.values().forEach(items -> items.forEach(item -> report.setProperty(item.key() + "outcome", "passed")));
@@ -104,7 +110,8 @@ final class ContractProof {
                     }
                     if (!expected.containsKey(test)) continue;
                     if (events.containsKey(test)) throw new MojoFailureException("SK009: duplicate report for " + test);
-                    if (runId != null && (!file.getFileName().toString().equals("TEST-" + test + ".xml")
+                    if (runId != null && (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)
+                            || !file.getFileName().toString().equals("TEST-" + test + ".xml")
                             || !suite.getAttribute("tests").equals(Integer.toString(results.getLength()))
                             || !suite.getAttribute("failures").equals("0") || !suite.getAttribute("errors").equals("0")
                             || !suite.getAttribute("skipped").equals("0") || !current(suite, runId, build))) {
@@ -130,6 +137,10 @@ final class ContractProof {
             String name = result.getAttribute("name");
             var item = cases.get(name);
             if (item == null) {
+                if (result.hasAttribute("status") || result.getElementsByTagName("skipped").getLength() != 0
+                        || result.getElementsByTagName("failure").getLength() != 0 || result.getElementsByTagName("error").getLength() != 0) {
+                    throw new MojoFailureException("SK009: contradictory outcomes in " + test);
+                }
                 // Implementation-specific tests may coexist with the inherited contract.
                 String method = name.split("[\\[(]", 2)[0];
                 if (cases.containsKey(method) || cases.containsKey(method + "()[1]")) {
@@ -161,7 +172,9 @@ final class ContractProof {
         for (int i = 0; i < properties.getLength(); i++) {
             var property = (Element) properties.item(i);
             String key = property.getAttribute("name");
-            if (required.containsKey(key) && (!found.add(key) || !required.get(key).equals(property.getAttribute("value")))) {
+            if (required.containsKey(key) && (!property.getParentNode().getNodeName().equals("properties")
+                    || property.getParentNode().getParentNode() != suite || !found.add(key)
+                    || !required.get(key).equals(property.getAttribute("value")))) {
                 return false;
             }
         }

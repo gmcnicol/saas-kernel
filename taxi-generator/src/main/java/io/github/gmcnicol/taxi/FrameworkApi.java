@@ -3,6 +3,7 @@ package io.github.gmcnicol.taxi;
 import static io.github.gmcnicol.taxi.OperationInventory.*;
 
 import java.util.Set;
+import java.util.regex.Pattern;
 
 /** Supported framework lifecycle implementations, not authority for arbitrary calls into those JARs. */
 final class FrameworkApi {
@@ -47,6 +48,40 @@ final class FrameworkApi {
             "57e8fdb6de949e7ec2617683fec03af0253bdbdf4bf3d2651a926a94413df283", // spring-tx-7.0.8.jar
             "4d4ed7ecb0453d25d735ea27d025ea36b003c3d29cb7d006bedd6d5188a2f5c0", // spring-web-7.0.8.jar
             "48f7e1e2d0d46e98ed3fa30d5a64cb1f7ed2aa339a82edcd87289ed8ff216f04"); // spring-webmvc-7.0.8.jar
+
+    private static final Pattern PLATFORM_TYPES = Pattern.compile(
+            "java/lang/(Object|Record|Enum|Iterable|Runnable|AutoCloseable|Comparable|String|StringBuilder|StringBuffer|"
+            + "CharSequence|Number|Boolean|Character|Byte|Short|Integer|Long|Float|Double|Math|StrictMath|Throwable|Exception|"
+            + "RuntimeException|IllegalArgumentException|IllegalStateException|NullPointerException|UnsupportedOperationException|"
+            + "IndexOutOfBoundsException|ArithmeticException|NumberFormatException|AssertionError)"
+            + "|java/math/(BigInteger|BigDecimal|MathContext|RoundingMode)"
+            + "|java/time/(Instant|Clock|ZoneId|ZoneOffset|Duration|Period|Month|Year|YearMonth|DayOfWeek|LocalDate|LocalDateTime|"
+            + "LocalTime|OffsetDateTime|OffsetTime|ZonedDateTime|format/DateTimeFormatter|temporal/ChronoUnit)"
+            + "|java/net/(URI|URLEncoder|URLDecoder)|java/nio/charset/Charset"
+            + "|java/util/(Objects|Arrays|Collections|Collection|List|ArrayList|LinkedList|Deque|ArrayDeque|Set|HashSet|LinkedHashSet|TreeSet|"
+            + "Map|Map\\$Entry|HashMap|LinkedHashMap|TreeMap|EnumMap|EnumSet|Iterator|ListIterator|Spliterator|Comparator|Optional(Int|Long|Double)?|"
+            + "Locale|Date|UUID|Base64(\\$Encoder|\\$Decoder)?|StringJoiner|NoSuchElementException|regex/(Pattern|Matcher)|"
+            + "stream/(Stream|IntStream|LongStream|DoubleStream|Collectors|Collector)|logging/(Logger|Level)|"
+            + "function/((Bi|Int|Long|Double)?(Consumer|Function|Predicate|Supplier)|UnaryOperator|BinaryOperator)|"
+            + "concurrent/(Callable|BlockingQueue|ConcurrentHashMap|atomic/Atomic(Integer|Long|Boolean|Reference)))"
+            + "|java/sql/(Connection|Statement|PreparedStatement|CallableStatement|ResultSet|ResultSetMetaData|Blob|Clob|NClob|SQLXML|"
+            + "SQLException|Timestamp|Time|Date|Array|DriverManager)"
+            + "|java/io/(IOException|UncheckedIOException|OutputStream|ByteArrayOutputStream|PrintStream|PrintWriter|Writer|StringWriter|CharArrayWriter)");
+
+    // Being supplied by the JDK proves identity, not purity. JDBC effects and disclosure sinks
+    // still go through their own checks; reflective execution, scripts and opaque schedulers do not qualify.
+    static boolean platform(Method target) {
+        String owner = target.owner();
+        return switch (owner) {
+            case "java/lang/Class" -> target.name().matches("cast|isInstance|isAssignableFrom|get(Name|SimpleName|CanonicalName)|isEnum");
+            case "java/lang/System" -> target.name().matches("arraycopy|currentTimeMillis|nanoTime|identityHashCode|lineSeparator|getProperty|getenv|getLogger");
+            case "java/lang/System$Logger" -> target.name().matches("log|logrb|isLoggable");
+            case "java/lang/Thread" -> target.name().matches("currentThread|interrupt|interrupted|isInterrupted|sleep");
+            case "java/beans/PropertyChangeSupport" -> target.name().equals("firePropertyChange");
+            case "javax/sql/DataSource" -> target.name().equals("getConnection");
+            default -> PLATFORM_TYPES.matcher(owner).matches();
+        };
+    }
 
     static boolean supports(Method target) {
         String name = target.name();

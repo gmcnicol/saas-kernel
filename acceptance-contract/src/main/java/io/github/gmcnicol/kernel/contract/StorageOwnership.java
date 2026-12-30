@@ -37,6 +37,8 @@ final class StorageOwnership {
         if (scope.projection().equals(sample.markerOwner()))
             assertTrue(row.containsValue(sample.marker()), "SK005 missing probe at public." + scope.projection() + "; seed a unique value");
         for (String table : scope.additional().keySet()) otherRelations.put(table, contents(db, table));
+        // A low-cardinality or transformed value cannot identify the tenant that lost or gained a row.
+        for (String table : Set.of(scope.projection(), scope.history())) otherRelations.put(table, contents(db, table));
     }
 
     private Map<String, Object> projection(JdbcTemplate db) {
@@ -45,19 +47,33 @@ final class StorageOwnership {
         return rows.isEmpty() ? Map.of() : rows.getFirst();
     }
 
-    private static String contents(JdbcTemplate db, String table) {
-        return db.queryForObject("SELECT coalesce(jsonb_agg(t ORDER BY to_jsonb(t))::text, '[]') FROM " + table + " t", String.class);
+    private String contents(JdbcTemplate db, String table) {
+        String sql = "SELECT coalesce(jsonb_agg(t ORDER BY to_jsonb(t))::text, '[]') FROM " + table + " t";
+        return scope.additional().containsKey(table) ? db.queryForObject(sql, String.class)
+                : db.queryForObject(sql + " WHERE tenant_id IS DISTINCT FROM ?", String.class, tenant);
     }
 
     private void track(String table, String column, String value) {
         var representations = new HashSet<String>();
         representations.add(value);
-        byte[] bytes = value.getBytes(UTF_8);
-        representations.add(HexFormat.of().formatHex(bytes));
-        representations.add(Base64.getEncoder().withoutPadding().encodeToString(bytes));
-        representations.add(Base64.getUrlEncoder().withoutPadding().encodeToString(bytes));
-        representations.add(new StringBuilder(value).reverse().toString());
-        if (value.matches("\\d{4}-\\d{2}-\\d{2}T.*Z")) representations.add(Long.toString(Instant.parse(value).toEpochMilli()));
+        representations.add(value.toUpperCase(java.util.Locale.ROOT));
+        representations.add(value.toLowerCase(java.util.Locale.ROOT));
+        String compact = value.replace("-", "");
+        if (!compact.isEmpty()) representations.add(compact);
+        representations.add(java.net.URLEncoder.encode(value, UTF_8));
+        if (value.matches("\\d{4}-\\d{2}-\\d{2}T.*Z")) {
+            var instant = Instant.parse(value);
+            representations.add(Long.toString(instant.toEpochMilli()));
+            representations.add(Long.toString(instant.getEpochSecond()));
+        }
+        for (String text : Set.copyOf(representations)) {
+            byte[] bytes = text.getBytes(UTF_8);
+            representations.add(HexFormat.of().formatHex(bytes));
+            representations.add(HexFormat.of().withUpperCase().formatHex(bytes));
+            representations.add(Base64.getEncoder().withoutPadding().encodeToString(bytes));
+            representations.add(Base64.getUrlEncoder().withoutPadding().encodeToString(bytes));
+            representations.add(new StringBuilder(text).reverse().toString());
+        }
         values.put("public." + table + "." + column, representations);
     }
 
@@ -67,15 +83,21 @@ final class StorageOwnership {
             assertEquals(projection, !current.isEmpty(), "SK007 erasure at public." + scope.projection() + "; verify physical deletion");
             otherRelations.forEach((table, before) -> assertTrue(before.equals(contents(db, table)),
                     "SK005 second owner at public." + table + "; remove writes outside the bound projection and history"));
+            assertEquals(history ? 1 : 0, db.queryForObject("SELECT count(*) FROM " + scope.history()
+                    + " WHERE tenant_id = ?", Integer.class, tenant),
+                    "SK005 duplicate or missing history at public." + scope.history() + "; retain one row per Intent");
             var tables = db.queryForList("""
                     SELECT format('%I.%I', nspname, relname) FROM pg_class JOIN pg_namespace ON relnamespace = pg_namespace.oid
                     WHERE nspname !~ '^pg_' AND nspname <> 'information_schema' AND relkind IN ('r','m')
                     """, String.class);
             var counts = new HashMap<String, Integer>();
             for (String table : tables) {
+                boolean unreviewed = !table.startsWith("kernel.") && !table.equals("public.flyway_application_schema_history")
+                        && !(table.startsWith("public.") && otherRelations.containsKey(table.substring("public.".length())));
                 db.query("SELECT field.key, field.value FROM " + table + " t CROSS JOIN LATERAL jsonb_each_text(to_jsonb(t)) AS field(key,value) "
                         + "WHERE field.value IS NOT NULL", row -> {
                     String location = table + "." + row.getString(1);
+                    if (unreviewed) duplicate(location);
                     String text = row.getString(2);
                     values.forEach((owner, encodings) -> {
                         for (String encoding : encodings) {

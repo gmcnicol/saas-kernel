@@ -43,12 +43,17 @@ final class StorageUpgrade {
 
     static void requireDrain(JdbcTemplate db, Sample sample) {
         UUID id = legacy(db, sample, "unfinished", "pending", "PENDING");
-        var failure = assertThrows(FlywayException.class, () -> kernel(db, "latest"),
-                "SK007 kernel V6 must reject unfinished work; drain before cutover");
-        assertTrue(failure.getMessage().contains("Drain pending Intents"), "SK007 expected pending drain guard at kernel V6");
-        assertEquals(1, db.update("UPDATE kernel.typed_intent SET status = 'STALE', completed_at = now() "
-                + "WHERE id = ? AND status = 'PENDING' AND payload_content IS NOT NULL", id),
-                "SK007 kernel V6 must retain pending input on failed cutover");
+        for (String state : java.util.List.of("PENDING", "CLAIMED", "RETRY_WAIT")) {
+            assertEquals(1, db.update("UPDATE kernel.typed_intent SET status = ? WHERE id = ?", state, id));
+            String message = "SK007 kernel V6 must reject " + state + " work intact; drain before cutover";
+            var failure = assertThrows(FlywayException.class, () -> kernel(db, "latest"), message);
+            assertTrue(failure.getMessage().contains("Drain pending Intents"), message);
+            assertTrue(db.queryForObject("""
+                    SELECT status = ? AND payload_content::jsonb = jsonb_build_object(?::text, ?)
+                    FROM kernel.typed_intent WHERE id = ?
+                    """, Boolean.class, state, sample.legacyKey(), sample.value(), id), message);
+        }
+        assertEquals(1, db.update("UPDATE kernel.typed_intent SET status = 'STALE', completed_at = now() WHERE id = ?", id));
     }
 
     static UUID legacy(JdbcTemplate db, Sample sample, String tenant, String subject, String status) {
@@ -92,15 +97,26 @@ final class StorageUpgrade {
     }
 
     static void references(JdbcTemplate db, UUID id, Sample sample, String tenant, String version) {
+        references(db, id, sample, tenant, version, "prior");
+    }
+
+    static void references(JdbcTemplate db, UUID id, Sample sample, String tenant, String version, String subject) {
+        var action = sample.payload().actionType();
         assertEquals(1, db.queryForObject("""
                 SELECT count(*) FROM kernel.typed_intent i
                 JOIN kernel.typed_action_offer o ON (o.id, o.tenant_id) = (i.action_offer_id, i.tenant_id)
                 JOIN kernel.typed_evaluation_snapshot s ON (s.id, s.tenant_id) = (o.evaluation_snapshot_id, o.tenant_id)
                 JOIN kernel.typed_event e ON (e.intent_id, e.tenant_id) = (i.id, i.tenant_id)
                 WHERE i.id = ? AND i.tenant_id = ? AND i.status = 'SUCCEEDED' AND i.action_id = ?
-                    AND e.sequence = 1 AND e.event_type = ? AND i.subject_id = s.subject_id
-                """, Integer.class, id, tenant, sample.payload().actionType().qualifiedName(),
-                sample.payload().actionType().eventTypes().getFirst().qualifiedName()),
-                "SK007 broken reference at kernel.typed_event; retain the Intent chain after V" + version);
+                    AND e.sequence = 1 AND e.event_type = ? AND i.subject_id = s.subject_id AND s.subject_id = ?
+                    AND i.subject_id = o.subject_id AND i.subject_type = s.subject_type AND i.subject_type = o.subject_type
+                    AND i.action_id = o.action_id AND i.projection_type = s.projection_type AND e.projection_type = i.projection_type
+                    AND i.payload_type = o.payload_type AND i.payload_type = ? AND i.projection_type = ?
+                    AND i.expected_state_checksum = s.state_checksum AND o.state_checksum = s.state_checksum
+                    AND i.expected_state_version = s.state_version AND e.resulting_state_version = s.state_version + 1
+                    AND (SELECT count(*) FROM kernel.typed_event WHERE intent_id = i.id) = 1
+                """, Integer.class, id, tenant, action.qualifiedName(), action.eventTypes().getFirst().qualifiedName(),
+                subject, action.candidateType().qualifiedName(), action.projectionType().qualifiedName()),
+                "SK007 broken reference at kernel.typed_event; retain the Intent chain after " + version);
     }
 }

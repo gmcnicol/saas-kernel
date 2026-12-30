@@ -40,7 +40,7 @@ def require(condition, message):
         raise ValueError(message)
 
 
-def seed(source, repository):
+def seed(source, repository, invoker=None):
     # Follow directory symlinks in the seed, but never link Maven's writable
     # metadata back to it. Other io/github groups are real dependencies.
     def ignore(directory, names):
@@ -49,6 +49,20 @@ def seed(source, repository):
         return {n for n in names if n == '_remote.repositories' or n.endswith('.lastUpdated')}
 
     shutil.copytree(source, repository, ignore=ignore, copy_function=shutil.copyfile)
+    # Invoker resolves the standalone adoption POM in a separate repository.
+    # Import only third-party payloads, not its producer builds or resolver metadata.
+    if invoker is not None:
+        require(invoker.is_dir(), 'Missing Invoker repository')
+        for path in invoker.rglob('*'):
+            relative = path.relative_to(invoker)
+            if relative.is_relative_to(GROUP_PATH) or path.suffix not in ('.pom', '.jar') or not path.is_file():
+                continue
+            target = repository / relative
+            if target.exists():
+                require(target.read_bytes() == path.read_bytes(), f'Conflicting third-party inputs: {relative}')
+            else:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(path, target)
     require(not (repository / GROUP_PATH).exists(), 'Seed contains Kernel artefacts')
 
 
@@ -506,6 +520,7 @@ def regression(work, output, version, identities, reactor, library):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--repository', type=Path, required=True, help='populated third-party Maven cache (read only)')
+    parser.add_argument('--invoker-repository', type=Path, help='same-build standalone third-party dependencies')
     parser.add_argument('--stage', type=Path, help='verified immutable release directory instead of checkout outputs')
     parser.add_argument('--invocation', type=uuid.UUID, help='fresh qualification runner ID')
     parser.add_argument('--output', type=Path, help='new evidence directory with --stage, otherwise parent directory')
@@ -534,7 +549,7 @@ def main():
         work = Path(scratch)
         consumer(work / 'ledgerling', reactor, version)
         repository = work / 'local-repository'
-        seed(source, repository)
+        seed(source, repository, args.invoker_repository)
         identities = stage(repository, version, output, args.stage)
         library = work / 'test-library'
         (repository / GROUP_PATH / CONTRACT).rename(library)

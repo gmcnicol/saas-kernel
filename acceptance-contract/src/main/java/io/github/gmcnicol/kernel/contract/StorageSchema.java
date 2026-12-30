@@ -14,6 +14,8 @@ final class StorageSchema {
 
     // Keys are safe diagnostic locations. Never print definitions, settings, or row contents.
     static Map<String, String> observe(JdbcTemplate db) {
+        if (!Boolean.TRUE.equals(db.queryForObject("SELECT current_setting('server_version_num')::int / 10000 = 18",
+                Boolean.class))) fail("SK007 unsupported PostgreSQL version; qualify the reviewed PostgreSQL 18 profile");
         var facts = new TreeMap<String, String>();
         db.query("""
                 WITH ns AS (SELECT oid, nspname, nspowner, nspacl FROM pg_namespace
@@ -22,13 +24,13 @@ final class StorageSchema {
                         JOIN ns ON ns.oid = relnamespace WHERE relkind NOT IN ('i','I'))
                 SELECT 'schema ' || nspname, concat_ws(':', nspowner::regrole, nspacl) FROM ns
                 UNION ALL SELECT 'relation ' || path,
-                    concat_ws(':', relkind, relowner::regrole, relrowsecurity, relforcerowsecurity, relpersistence, reloptions, relispartition)
+                    concat_ws(':', relkind, relowner::regrole, relrowsecurity, relforcerowsecurity, relpersistence, reloptions, relispartition, relreplident)
                     FROM rel
                 UNION ALL SELECT 'grant ' || path || ' to ' || grantee::regrole || ' ' || privilege_type,
                     concat_ws(':', grantor::regrole, is_grantable) FROM rel, aclexplode(relacl)
                     WHERE grantee <> relowner
                 UNION ALL SELECT 'column ' || path || '.' || attname,
-                    concat_ws(':', format_type(atttypid, atttypmod), attnotnull, attidentity, attgenerated,
+                    concat_ws(':', format_type(atttypid, atttypmod), attnum, attnotnull, attidentity, attgenerated, attcollation::regcollation,
                               pg_get_expr(adbin, adrelid))
                     FROM rel JOIN pg_attribute a ON attrelid = rel.oid
                     LEFT JOIN pg_attrdef ON adrelid = attrelid AND adnum = attnum
@@ -44,6 +46,12 @@ final class StorageSchema {
                     FROM rel JOIN pg_index ON indrelid = rel.oid JOIN pg_class c ON c.oid = indexrelid
                 UNION ALL SELECT 'trigger ' || path || '.' || tgname, concat_ws(':', tgenabled, pg_get_triggerdef(t.oid))
                     FROM rel JOIN pg_trigger t ON tgrelid = rel.oid WHERE NOT tgisinternal
+                UNION ALL SELECT 'disabled internal trigger ' || path || '.' || tgname, tgenabled::text
+                    FROM rel JOIN pg_trigger t ON tgrelid = rel.oid WHERE tgisinternal AND tgenabled <> 'O'
+                UNION ALL SELECT 'type ' || ns.nspname || '.' || typname, concat_ws(':', typowner::regrole, typtype, typacl)
+                    FROM pg_type JOIN ns ON typnamespace = ns.oid WHERE typrelid = 0 AND typelem = 0
+                UNION ALL SELECT 'sequence ' || path, concat_ws(':', seqstart, seqincrement, seqmax, seqmin, seqcache, seqcycle)
+                    FROM rel JOIN pg_sequence ON seqrelid = rel.oid
                 UNION ALL SELECT 'event trigger ' || evtname, concat_ws(':', evtenabled, evtevent, evttags, evtfoid::regproc)
                     FROM pg_event_trigger
                 UNION ALL SELECT 'extension ' || extname, extversion FROM pg_extension
@@ -54,7 +62,7 @@ final class StorageSchema {
                 UNION ALL SELECT 'rule ' || path || '.' || rulename, pg_get_ruledef(r.oid)
                     FROM rel JOIN pg_rewrite r ON ev_class = rel.oid
                 UNION ALL SELECT 'routine ' || p.oid::regprocedure,
-                    concat_ws(':', proowner::regrole, proacl, proconfig, prosecdef, prosrc)
+                    concat_ws(':', proowner::regrole, proacl, proconfig, prosecdef, prosrc, prosqlbody, provolatile, proleakproof, proisstrict)
                     FROM pg_proc p JOIN ns ON pronamespace = ns.oid
                 UNION ALL SELECT 'role ' || rolname, concat_ws(':', rolsuper, rolinherit, rolcreaterole,
                     rolcreatedb, rolcanlogin, rolreplication, rolbypassrls, rolconfig) FROM pg_roles
@@ -102,7 +110,7 @@ final class StorageSchema {
     private static void table(Map<String, String> facts, String owner, String name, boolean scoped,
                               String runtime, String worker) {
         String path = "public." + name;
-        facts.put("relation " + path, "r:" + owner + (scoped ? ":t:t:p:f" : ":f:f:p:f"));
+        facts.put("relation " + path, "r:" + owner + (scoped ? ":t:t:p:f:d" : ":f:f:p:f:d"));
         if (scoped) {
             String tenant = "(tenant_id = current_setting('kernel.tenant_id'::text, true))";
             facts.put("policy " + path + ".tenant_isolation", "PERMISSIVE:{public}:ALL:" + tenant + ":" + tenant);

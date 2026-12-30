@@ -54,12 +54,24 @@ class QualificationTests(PromotionFixture):
                 (directory / 'failure.json').unlink()
                 directory.rmdir()
 
+    def test_invalid_stage_is_evidence_failure_before_consumer_launch(self):
+        self.candidate('0.4.1')
+        (self.directory / 'saas-kernel-0.4.1.jar').write_bytes(b'changed')
+        self.qualify('invalid-stage')
+        report = json.loads((self.base / 'evidence-failure/failure.json').read_text())
+        self.assertEqual((report['phase'], report['category'], report['consumer-exit']),
+                         ('stage-verification', 'evidence', None))
+
     def test_no_receipt_on_missing_failed_or_unrelated_consumer_proof(self):
         self.candidate('0.4.1')
         for scenario in ('nonzero', 'failure', 'skipped', 'generic', 'wrong-exit', 'count-only', 'stale',
                          'partial-operation', 'wrong-module', 'wrong-jar', 'wrong-invocation', 'wrong-receipt', 'reused-run', 'changed-stage'):
             with self.subTest(scenario=scenario):
                 self.qualify(scenario)
+                failure = self.base / 'evidence-failure/failure.json'
+                self.assertEqual(json.loads(failure.read_text())['status'], 'failed')
+                failure.unlink()
+                failure.parent.rmdir()
 
     def test_only_original_exact_qualification_allows_retry_on_fresh_runner(self):
         self.candidate('0.4.1')

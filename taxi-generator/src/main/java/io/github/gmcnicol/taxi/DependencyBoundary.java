@@ -18,7 +18,8 @@ final class DependencyBoundary {
             "L" + SPRING + "context/annotation/Import;", "L" + SPRING + "stereotype/Component;",
             "L" + SPRING + "stereotype/Controller;", "L" + SPRING + "stereotype/Service;",
             "L" + SPRING + "stereotype/Repository;", "L" + SPRING + "web/bind/annotation/RestController;",
-            "L" + SPRING + "boot/autoconfigure/AutoConfiguration;");
+            "L" + SPRING + "boot/autoconfigure/AutoConfiguration;",
+            "L" + SPRING + "context/annotation/ImportResource;");
     private final OperationInventory inventory;
     private final Map<Path, String> artifacts;
     private final Map<String, Path> sources = new HashMap<>();
@@ -77,8 +78,9 @@ final class DependencyBoundary {
         annotated.clear();
         pending.addAll(new TreeSet<>(registrations));
         pending.addAll(inventory.classes.keySet());
-        for (String api : List.of(SPRING + "boot/ApplicationRunner", SPRING + "boot/CommandLineRunner",
-                SPRING + "context/ApplicationListener", SPRING + "beans/factory/config/BeanPostProcessor",
+        for (String api : LIFECYCLE.keySet()) pending.addAll(subtypes.getOrDefault(api, List.of()));
+        for (String api : List.of(SPRING + "beans/factory/config/BeanPostProcessor",
+                SPRING + "beans/factory/FactoryBean", SPRING + "beans/factory/support/BeanDefinitionRegistryPostProcessor",
                 SPRING + "beans/factory/config/BeanFactoryPostProcessor", APP + "ApplicationWorkflowData",
                 PACK + "TypedEventProjector", PACK + "TypedIntentHandler", PACK + "TypedApplicabilityPolicy",
                 PACK + "TypedFactDerivation", APP + "Kernel", APP + "AuthorisedReads", APP + "AuthorisedDisclosures")) {
@@ -157,6 +159,7 @@ final class DependencyBoundary {
     private void reference(Object value) {
         if (value instanceof Handle handle) pending.add(handle.getOwner());
         if (value instanceof Type type && type.getSort() == Type.OBJECT) pending.add(type.getInternalName());
+        if (value instanceof AnnotationNode annotation) reference(annotation.values);
         if (value instanceof List<?> values) values.forEach(this::reference);
     }
 
@@ -206,7 +209,8 @@ final class DependencyBoundary {
         if (source != null && frameworks.contains(source) && FrameworkApi.supports(call.target())) return;
         if (source == null) {
             var platform = ClassLoader.getPlatformClassLoader().getResource(owner + ".class");
-            if (kernelApi(owner) || platform != null && platform.getProtocol().equals("jrt")) return;
+            if (kernelApi(owner) || platform != null && platform.getProtocol().equals("jrt")
+                    && FrameworkApi.platform(call.target())) return;
         }
         inventory.violations.add("SK006: " + call.site() + inventory.path(call.caller()) + " unresolved dependency "
                 + (source == null ? owner : artifacts.get(source) + " " + owner)

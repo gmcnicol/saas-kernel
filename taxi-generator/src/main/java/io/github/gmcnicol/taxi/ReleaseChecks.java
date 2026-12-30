@@ -95,8 +95,11 @@ final class ReleaseChecks {
 
         for (Method method : inventory.flows.keySet()) {
             Set<Origin> result = results.getOrDefault(method, Set.of());
-            if (inventory.routes.contains(method)) {
-                boolean deferred = method.result().matches(".*/(Supplier|Callable|CompletionStage|CompletableFuture|StreamingResponseBody|Flux|Mono)")
+            var annotations = inventory.methods.get(method).visibleAnnotations;
+            boolean published = annotations != null && annotations.stream().anyMatch(a ->
+                    a.desc.matches(".*/(MessageMapping|SendTo|SendToUser|EventListener|TransactionalEventListener|JmsListener|KafkaListener|RabbitListener);"));
+            if (published || inventory.routes.contains(method)) {
+                boolean deferred = published || method.result().matches(".*/(Supplier|Callable|CompletionStage|CompletableFuture|StreamingResponseBody|Flux|Mono)")
                         || flowReturnsCallback(method);
                 check(method, method.display() + " return", result, deferred);
             }
@@ -104,7 +107,15 @@ final class ReleaseChecks {
             for (Call call : inventory.calls(method)) {
                 boolean fenced = inventory.is(call.target().owner(), APP + "AuthorisedDisclosures")
                         && Set.of("send", "derive").contains(call.target().name());
-                if (!fenced && (!destination(call) || sourceConsumer(call))) continue;
+                if (fenced) {
+                    for (var sink : call.inputs().getLast()) {
+                        var reference = inventory.calls.get(sink);
+                        if (reference != null && reference.reference() && reference.implementations().isEmpty()) {
+                            inventory.violations.add("SK003: " + call.site() + " reaches " + reference.site()
+                                    + " without a verifiable fresh release fence; bind an inspected synchronous delivery");
+                        }
+                    }
+                } else if (!destination(call) || sourceConsumer(call)) continue;
                 Set<Origin> inputs = new HashSet<>(controls.getOrDefault(method, Set.of()));
                 collect(inputs, inventory.flows.get(method).extra.getOrDefault(call.instruction(), Set.of()));
                 // A fence validates selected rows, not a side channel deciding whether to send.
@@ -178,6 +189,11 @@ final class ReleaseChecks {
                         .computeIfAbsent(position, ignored -> new HashSet<>()).addAll(written);
                 // Writing this.cache does not make every other field of the service a raw value.
                 if (position == 0 && (inventory.methods.get(method).access & ACC_STATIC) == 0) continue;
+            }
+            var previous = inventory.calls.get(receiver);
+            if (previous != null && previous.instance() && previous.target().owner().matches("java/lang/String(Builder|Buffer)|java/util/StringJoiner")
+                    && previous.target().owner().equals(previous.target().result())) {
+                pending.addAll(previous.inputs().getFirst());
             }
             if (receiver instanceof FieldInsnNode field) {
                 changed |= remember(method, field, written);
@@ -376,7 +392,7 @@ final class ReleaseChecks {
         if (!call.target().owner().matches("java/io/(OutputStream|FileOutputStream)|java/nio/file/Files|java/net/http/HttpClient|"
                 + APP + "AuthorisedDisclosures\\$Sink") || !call.target().name().matches("write|send")) return false;
         if (inventory.calls(method).stream().anyMatch(c -> c != call && destination(c) && !formatterOutput(c))) return false;
-        return !BytecodeFlow.repeated(call.instruction());
+        return !inventory.flows.get(method).repeated(call.instruction());
     }
 
 
@@ -443,6 +459,12 @@ final class ReleaseChecks {
                     || name.equals("orElseThrow") && !call.argument(0).isEmpty()
                     || name.equals("getBytes") && call.target().desc().endsWith(")V")) return false;
             if (!elementOperation(call)) return true;
+        }
+        // Collection.add may dispatch to a delivery queue, even through a helper parameter.
+        if (owner.equals("java/util/Collection") && name.matches("add|addAll") && call.instance()) {
+            var receivers = call.inputs().getFirst();
+            return !receivers.isEmpty() && receivers.stream().allMatch(n -> n instanceof TypeInsnNode type
+                    && type.getOpcode() == NEW && type.desc.matches("java/util/(ArrayList|HashSet|LinkedHashSet)"));
         }
         if (owner.equals("java/util/Arrays")) return name.matches("asList|copyOf|copyOfRange|stream|toString|deepToString|equals|deepEquals");
         if (owner.equals("java/util/Collections")) return name.matches("singleton.*|unmodifiable.*|empty.*|copy|fill");

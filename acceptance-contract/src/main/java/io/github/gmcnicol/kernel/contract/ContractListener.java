@@ -35,6 +35,8 @@ public final class ContractListener implements TestExecutionListener {
     private java.net.URL tests;
 
     @Override public void testPlanExecutionStarted(TestPlan plan) {
+        OPERATIONS.remove();
+        inputs = null;
         String run = System.getProperty("kernel.conformance.runId", "");
         if (!run.matches("[a-zA-Z0-9_-]+")) return;
         try {
@@ -43,7 +45,6 @@ public final class ContractListener implements TestExecutionListener {
             // JUnit logs listener exceptions rather than failing the build. Leave incomplete plans visible.
             pending = Files.createTempFile(directory, "plan-", ".pending");
             events.clear();
-            inputs = null;
             tests = build.resolve("test-classes").toUri().toURL();
             String index = "META-INF/saas-kernel/semantic-index.properties";
             if (!build.resolve("classes").resolve(index).toUri().toURL().equals(getClass().getClassLoader().getResource(index))) {
@@ -56,6 +57,10 @@ public final class ContractListener implements TestExecutionListener {
         } catch (IOException | java.net.URISyntaxException e) {
             throw new IllegalStateException("Cannot bind Kernel test evidence", e);
         }
+    }
+
+    @Override public void executionStarted(TestIdentifier test) {
+        if (inputs != null && test.isTest()) OPERATIONS.remove();
     }
 
     @Override public void executionSkipped(TestIdentifier test, String reason) { record(test, "SKIPPED"); }

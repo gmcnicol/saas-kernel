@@ -111,7 +111,9 @@ def failure_case(path, name):
     code = (path / 'exit-code').read_text().strip() if (path / 'exit-code').is_file() else ''
     log = (path / 'maven.log').read_text(errors='replace') if (path / 'maven.log').is_file() else ''
     rules = sorted(set(re.findall(r'\bSK00[1-9](?=[: ])', log)))
-    observed = {'exit': int(code) if re.fullmatch(r'-?\d{1,3}', code) else None, 'rules': rules}
+    totals = re.findall(r'^\[INFO\] Tests run: (\d{1,6}), Failures: 0, Errors: 0, Skipped: 0\s*$', log, re.M)
+    observed = {'exit': int(code) if re.fullmatch(r'-?\d{1,3}', code) else None, 'rules': rules,
+                'passing-suite-totals': [int(n) for n in totals[:10]]}
     category, reason = 'conformance', 'unexpected-verdict-or-proof'
     if not rules and code != '0':
         category, reason = 'infrastructure', 'maven-not-completed'
@@ -137,16 +139,20 @@ def failure_case(path, name):
             'expected': {'exit': int(bool(rule)), 'rule': rule, 'status': status, 'tests': tests}, 'observed': observed}
 
 
-def record_failure(output, results, invocation, phase, code):
+def record_failure(output, results, invocation, phase, code, error):
+    # A gate may reject even complete-looking cases. Never reflect an exception's contents.
     failed = [failure_case(results / name, name) for name in CASES
-              if (results / name).is_dir() and not (results / name / 'cases.txt').exists()]
-    report = {'status': 'failed', 'phase': phase, 'invocation': invocation, 'consumer-exit': code, 'cases': failed}
+              if (results / name).is_dir() and (not (results / name / 'cases.txt').exists()
+                                               or str(error).endswith(': ' + name))]
+    report = {'status': 'failed', 'phase': phase, 'invocation': invocation, 'consumer-exit': code, 'cases': failed,
+              'category': 'evidence' if phase != 'consumer' else 'infrastructure' if not failed else 'case-failure'}
     transcript = results.parent / 'consumer.log'
     if transcript.is_file():
         summary = transcript.read_text(errors='replace')
         for token, reason in (('FileNotFoundError', 'missing-file'), ('No such file', 'missing-file'),
                               ('No space left', 'disk-full'), ('Permission denied', 'permission'),
                               ('Invalid cross-device link', 'cross-device'), ('SyntaxError', 'python-syntax'),
+                              ('Missing Invoker repository', 'missing-invoker'), ('Conflicting third-party', 'seed-conflict'),
                               ('Traceback', 'harness-exception'), ('Unexpected', 'unexpected-result'),
                               ('Passing test', 'test-inventory'), ('changed', 'changed-input'),
                               ('resolve', 'dependency-resolution'), ('Conformance regression failed', 'case-assertion')):
@@ -159,24 +165,27 @@ def record_failure(output, results, invocation, phase, code):
     print('Qualification failure: ' + json.dumps(report, sort_keys=True), file=sys.stderr)
 
 
-def qualify(repository, stage, output):
+def qualify(repository, stage, output, invoker_repository=None):
     stage = external_directory(ROOT, stage)
     output = external_directory(ROOT, output, new=True)
     require(not output.is_relative_to(stage), 'Evidence must be outside the payload')
-    record = verify(ROOT, stage)
-    checksums = read_file(stage / 'SHA256SUMS', MAX_METADATA)
-    build = None
-    if os.environ.get('GITHUB_EVENT_NAME') == 'pull_request':
-        build = {'repository': os.environ['GITHUB_REPOSITORY'], 'head': os.environ['PR_HEAD_SHA'],
-                 'run': int(os.environ['GITHUB_RUN_ID']), 'attempt': int(os.environ['GITHUB_RUN_ATTEMPT'])}
-        require(record['sha'] == os.environ['GITHUB_SHA'], 'Wrong PR checkout')
     invocation = str(uuid.uuid4())
     with tempfile.TemporaryDirectory() as scratch:
         results = Path(scratch) / 'results'
         command = [sys.executable, 'scripts/test-conformance.py', '--repository', str(repository),
                    '--stage', str(stage), '--output', str(results), '--invocation', invocation]
-        phase, code = 'consumer', None
+        if invoker_repository is not None:
+            command.extend(['--invoker-repository', str(invoker_repository)])
+        phase, code = 'stage-verification', None
         try:
+            record = verify(ROOT, stage)
+            checksums = read_file(stage / 'SHA256SUMS', MAX_METADATA)
+            build = None
+            if os.environ.get('GITHUB_EVENT_NAME') == 'pull_request':
+                build = {'repository': os.environ['GITHUB_REPOSITORY'], 'head': os.environ['PR_HEAD_SHA'],
+                         'run': int(os.environ['GITHUB_RUN_ID']), 'attempt': int(os.environ['GITHUB_RUN_ATTEMPT'])}
+                require(record['sha'] == os.environ['GITHUB_SHA'], 'Wrong PR checkout')
+            phase = 'consumer'
             with (Path(scratch) / 'consumer.log').open('wb') as stream:
                 code = subprocess.run(command, cwd=ROOT, stdout=stream, stderr=subprocess.STDOUT).returncode
             require(code == 0, 'External consumer qualification failed')
@@ -185,24 +194,30 @@ def qualify(repository, stage, output):
                     'Stage changed during qualification')
             phase = 'evidence-validation'
             files = evidence(results, stage, record, build, invocation)
-        except (ReleaseError, OSError, KeyError, ValueError, TypeError):
-            record_failure(output, results, invocation, phase, code)
-            raise
-    output.mkdir(mode=0o700)
-    for name, data in files.items():
-        path = output / name
-        path.parent.mkdir(exist_ok=True)
-        with path.open('xb') as stream:
-            stream.write(data)
-    checksum = digest(files['qualification.json'])
-    if os.environ.get('GITHUB_OUTPUT'):
-        with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as stream:
-            stream.write('checksum=' + checksum + '\n')
+            phase = 'evidence-write'
+            checksum = digest(files['qualification.json'])
+            with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
+                ready = Path(tmp) / 'ready'
+                ready.mkdir(mode=0o700)
+                for name, data in files.items():
+                    path = ready / name
+                    path.parent.mkdir(exist_ok=True)
+                    with path.open('xb') as stream:
+                        stream.write(data)
+                if os.environ.get('GITHUB_OUTPUT'):
+                    with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as stream:
+                        stream.write('checksum=' + checksum + '\n')
+                ready.rename(output)
+        except Exception as error:
+            # Archive, XML and helper failures can contain untrusted data. Fail with a fixed phase only.
+            record_failure(output, results, invocation, phase, code, error)
+            raise ReleaseError('Failure in ' + phase + '; see sanitised failure.json') from None
     print(f'Validated {len(CASES)} external cases; qualification SHA-256: {checksum}')
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--invoker-repository', type=Path)
     for option in ('--repository', '--stage', '--output'):
         parser.add_argument(option, type=Path, required=True)
     try:

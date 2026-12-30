@@ -137,8 +137,10 @@ jobs:
         if: steps.version.outputs.release == 'true'
         env:
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          JAVA_TOOL_OPTIONS: -XX:ActiveProcessorCount=2 -XX:TieredStopAtLevel=1 -Xmx1200m
         run: |
           python3 scripts/qualification.py --repository "$HOME/.m2/repository" \
+            --invoker-repository taxi-generator/target/local-repository \
             --stage "$RUNNER_TEMP/kernel-release" --output "$RUNNER_TEMP/kernel-qualification"
       - name: Retain sanitised qualification failure only
         if: failure() && steps.qualification.outcome == 'failure'
@@ -154,7 +156,7 @@ jobs:
         with:
           name: kernel-qualification-${{ github.sha }}-${{ github.run_attempt }}-${{ steps.qualification.outputs.checksum }}
           path: ${{ runner.temp }}/kernel-qualification
-          retention-days: 1
+          retention-days: 14
           if-no-files-found: error
       - name: Retain exact tested release
         if: steps.version.outputs.release == 'true'

@@ -112,9 +112,12 @@ final class PackageCheck {
             var seen = new HashSet<String>();
             while (entries.hasMoreElements()) {
                 var entry = entries.nextElement();
-                if (entry.isDirectory()) continue;
                 String name = entry.getName();
                 if (!seen.add(name)) throw mismatch("duplicate " + name);
+                if (entry.isDirectory()) {
+                    if (entry.getSize() != 0) throw mismatch("directory contains data " + name);
+                    continue;
+                }
                 if (name.startsWith(LIB)) {
                     String library = name.substring(LIB.length());
                     String hash = expected.remove(library);
@@ -129,9 +132,16 @@ final class PackageCheck {
                     try (var in = zip.getInputStream(entry)) { check(name, launch.remove(name), sha256(in)); }
                     continue;
                 }
-                if (boot && (name.equals("BOOT-INF/classpath.idx") || name.equals("BOOT-INF/layers.idx")
-                        || name.equals("META-INF/BOOT.SF") && entry.getSize() == 0)) continue;
-                if (name.equals("META-INF/MANIFEST.MF") || name.matches("META-INF/maven/[^/]+/[^/]+/pom\\.(xml|properties)")) continue;
+                if (boot && (name.equals("BOOT-INF/classpath.idx") || name.equals("META-INF/BOOT.SF") && entry.getSize() == 0)) continue;
+                if (name.equals("META-INF/MANIFEST.MF") || boot && name.equals("BOOT-INF/layers.idx")
+                        || name.matches("META-INF/maven/[^/]+/[^/]+/pom\\.(xml|properties)")) {
+                    try (var in = zip.getInputStream(entry)) {
+                        byte[] magic = in.readNBytes(4);
+                        rejectArchive(name, magic);
+                        if (isClass(magic)) throw mismatch("class in packaging metadata " + name);
+                    }
+                    continue;
+                }
                 if (boot && !name.startsWith(BOOT) && !name.startsWith("META-INF/")) throw mismatch(name);
                 String file = boot && name.startsWith(BOOT) ? name.substring(BOOT.length()) : name;
                 if (!remaining.remove(file)) throw mismatch("unexpected " + name);
@@ -156,6 +166,19 @@ final class PackageCheck {
             }
         }
         if (!remaining.isEmpty()) throw mismatch("missing " + remaining.iterator().next());
+    }
+
+    static void rejectArchive(String name, byte[] magic) throws MojoFailureException {
+        if (name.toLowerCase(java.util.Locale.ROOT).endsWith(".jar") || magic.length == 4
+                && magic[0] == 'P' && magic[1] == 'K' && (magic[2] == 3 && magic[3] == 4
+                || magic[2] == 5 && magic[3] == 6 || magic[2] == 7 && magic[3] == 8)) {
+            throw mismatch("unsupported embedded archive " + name);
+        }
+    }
+
+    static boolean isClass(byte[] magic) {
+        return magic.length == 4 && magic[0] == (byte) 0xca && magic[1] == (byte) 0xfe
+                && magic[2] == (byte) 0xba && magic[3] == (byte) 0xbe;
     }
 
     static void check(String name, String expected, String actual) throws MojoFailureException {

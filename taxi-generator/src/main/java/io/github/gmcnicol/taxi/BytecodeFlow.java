@@ -42,6 +42,7 @@ final class BytecodeFlow {
     final Set<AbstractInsnNode> returns = new LinkedHashSet<>();
     private final Map<AbstractInsnNode, Frame> before = new HashMap<>();
     private final ArrayDeque<AbstractInsnNode> pending = new ArrayDeque<>();
+    private final Set<AbstractInsnNode> retried = new HashSet<>();
 
     BytecodeFlow(MethodNode method) {
         if (method.instructions.size() == 0) return;
@@ -95,6 +96,19 @@ final class BytecodeFlow {
             if (arrayStore(node)) {
                 for (var array : inputs.getFirst()) depend(array, inputs.getLast());
             }
+        }
+        // Catch-only effects can reveal a callee's inputs, and a catch can retry a fenced transfer.
+        for (var block : method.tryCatchBlocks) {
+            var handler = reachable(block.handler);
+            var exceptional = new HashSet<>(handler);
+            exceptional.removeAll(reachable(block.end));
+            var arguments = new HashSet<AbstractInsnNode>();
+            for (var node = block.start.getNext(); node != block.end; node = node.getNext()) {
+                if (!(node instanceof MethodInsnNode)) continue;
+                if (handler.contains(node)) retried.add(node);
+                for (var input : operands.getOrDefault(node, List.of())) arguments.addAll(input);
+            }
+            for (var effect : exceptional) depend(effect, arguments);
         }
         before.clear();
     }
@@ -168,8 +182,8 @@ final class BytecodeFlow {
         }
     }
 
-    static boolean repeated(AbstractInsnNode node) {
-        return successors(node).stream().anyMatch(next -> reachable(next).contains(node));
+    boolean repeated(AbstractInsnNode node) {
+        return retried.contains(node) || successors(node).stream().anyMatch(next -> reachable(next).contains(node));
     }
 
     private static Set<AbstractInsnNode> reachable(AbstractInsnNode start) {

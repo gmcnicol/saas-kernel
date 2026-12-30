@@ -88,12 +88,16 @@ final class RouteChecks {
 
     private static String path(AnnotationNode annotation, Method method) throws MojoFailureException {
         if (annotation.values == null) return "";
+        String path = null;
         for (int i = 0; i < annotation.values.size(); i += 2) {
-            if (!Set.of("path", "value").contains(annotation.values.get(i))) continue;
+            String key = (String) annotation.values.get(i);
+            if (key.equals("name")) continue;
             if (!(annotation.values.get(i + 1) instanceof List<?> values) || values.size() != 1) throw unsupported(method);
-            return values.getFirst().toString();
+            if (key.equals("produces") || key.equals("consumes")) continue;
+            if (path != null || !Set.of("path", "value").contains(key)) throw unsupported(method);
+            path = values.getFirst().toString();
         }
-        return "";
+        return path == null ? "" : path;
     }
 
     private static MojoFailureException unsupported(Method method) {

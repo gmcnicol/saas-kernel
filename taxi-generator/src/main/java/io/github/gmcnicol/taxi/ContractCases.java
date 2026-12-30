@@ -38,6 +38,7 @@ final class ContractCases {
             }
         }
         var missing = new TreeSet<>(required);
+        operations.keySet().forEach(route -> missing.add("HTTP:" + route));
         var expected = new TreeMap<String, Map<String, Case>>();
         try (var jar = Files.isDirectory(library) ? null : new ZipFile(library.toFile())) {
             for (var type : classes.values()) {
@@ -90,7 +91,7 @@ final class ContractCases {
         if (type.visibleAnnotations != null) for (var annotation : type.visibleAnnotations) {
             if (!annotation.desc.equals("L" + PACKAGE + "HttpRouteContract$Covers;")) continue;
             for (var route : (List<?>) annotation.values.get(1)) {
-                if (!missing.remove("HTTP:" + route)) {
+                if (!missing.remove("HTTP:" + route) || !operations.isEmpty() && !operations.containsKey(route)) {
                     throw new MojoFailureException("SK009: duplicate or unobserved protected route in " + type.name);
                 }
                 routes.add((String) route);
