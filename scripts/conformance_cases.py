@@ -52,8 +52,8 @@ CASES = {
     'adoption': ('disabled', '', 5),
     'baseline': ('pass', '', ENABLED),
     'package-second-main': ('pass', '', ENABLED),
-    'package-non-entry': ('fail', 'SK008', ENABLED),
-    'package-other-main': ('fail', 'SK008', ENABLED),
+    'package-non-entry': ('fail', 'SK008', 0),
+    'package-other-main': ('fail', 'SK008', 0),
     'incremental-disabled': ('disabled', '', ORDINARY),
     'presentation': ('pass', '', ENABLED),
     'remodelled': ('pass', '', ENABLED + 1),
@@ -132,10 +132,14 @@ for name in ('logging', 'second-output'):
     REQUIRED_DETAILS[name] = ('JdbcTemplate.queryForObject', 'Logger.log', 'release')
     for suffix in ('-omitted', '-false'):
         CASES[name + suffix] = ('disabled', '', ORDINARY)
+
+# Only post-test archive mutations share a control. Source changes require a fresh lifecycle.
+PACKAGE_CONTROLS = {'package-non-entry': 'baseline', 'package-other-main': 'package-second-main'}
 for name, target in (
     ('changed', 'spring-jdbc'), ('removed', 'spring-jdbc'), ('added', 'unexpected.jar'),
     ('renamed', 'spring-jdbc'), ('duplicate', 'spring-jdbc'), ('policy', 'policies.cedar'),
     ('index', 'semantic-index.properties'), ('resource', 'application.properties'),
 ):
-    CASES['package-' + name] = ('fail', 'SK008', ENABLED)
+    CASES['package-' + name] = ('fail', 'SK008', 0)
     REQUIRED_DETAILS['package-' + name] = (target,)
+    PACKAGE_CONTROLS['package-' + name] = 'baseline'

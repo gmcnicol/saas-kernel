@@ -10,7 +10,7 @@ import sys
 import tempfile
 import uuid
 
-from conformance_cases import CASES, REQUIRED_DETAILS, review
+from conformance_cases import CASES, PACKAGE_CONTROLS, REQUIRED_DETAILS, review
 from release import (CONTRACT, GENERATOR, GROUP, MAX_METADATA, ROOT, RUNTIME, ReleaseError, digest,
                      external_directory, properties, read_file, require, unique_object, verify)
 
@@ -22,7 +22,8 @@ def fresh_run(value, seen):
 
 
 def check_report(name, case, data, record, seen):
-    fresh_run(case['run'], seen)
+    if name not in PACKAGE_CONTROLS:
+        fresh_run(case['run'], seen)
     report = properties(data.replace(rb'\:', b':').replace(rb'\=', b'='))
     version = record['version']
     module = 'keep-in-touch-crm' if name == 'crm' else 'ledgerling'
@@ -50,6 +51,7 @@ def check_report(name, case, data, record, seen):
     else:
         diagnostic = report['diagnostic']
         require(case['detail'] == diagnostic and case['rule'] + ':' in diagnostic, 'Wrong rejection: ' + name)
+    return report
 
 
 def check_operations(name, report, pins):
@@ -131,7 +133,7 @@ def evidence(directory, stage, record, build, invocation=None):
     files = {'results.json': read_file(directory / 'results.json', MAX_METADATA)}
     results = json.loads(files['results.json'], object_pairs_hook=unique_object)
     cases = results['cases']
-    expected = {'schema': 1, 'source': record['sha'], 'tree': record['tree'],
+    expected = {'schema': 2, 'source': record['sha'], 'tree': record['tree'],
                 'invocation': invocation or results['invocation'], 'rules': 'SK001-SK009/' + record['version'],
                 'receipt': digest(read_file(stage / 'release.json', MAX_METADATA)), 'cases': cases}
     require(type(results['schema']) is int and results == expected and isinstance(cases, dict) and cases.keys() == CASES.keys(),
@@ -139,20 +141,26 @@ def evidence(directory, stage, record, build, invocation=None):
     require({p.name for p in directory.iterdir() if p.is_dir()} == set(CASES), 'Wrong qualification case directories')
     seen = set()
     fresh_run(results['invocation'], seen)
+    controls = {}
+    mutations = set()
     for name, (status, rule, tests) in CASES.items():
         case = cases[name]
-        code = int(status in ('fail', 'rejected'))
-        require(set(case) == {'status', 'rule', 'tests', 'exit', 'detail', 'run', 'report'}
-                and type(case['tests']) is int and type(case['exit']) is int
+        control = PACKAGE_CONTROLS.get(name)
+        code = None if control else int(status in ('fail', 'rejected'))
+        keys = {'status', 'rule', 'tests', 'exit', 'detail', 'run', 'report'}
+        if control:
+            keys.add('control')
+        require(set(case) == keys and type(case['tests']) is int and type(case['exit']) is type(code)
                 and (case['status'], case['rule'], case['tests'], case['exit']) == (status, rule, tests, code)
                 and isinstance(case['detail'], str), 'Unexpected outcome: ' + name)
-        if code:
+        if rule:
             require(all(s in case['detail'] for s in (rule, *REQUIRED_DETAILS[name])), 'Missing diagnostic: ' + name)
         else:
             require(not case['detail'], 'Unexpected diagnostic: ' + name)
         path = directory / name
         # Do not retain Maven logs, POMs, raw test reports or arbitrary harness output.
-        allowed = {'exit-code', 'cases.txt', 'result.properties', 'fixture.patch'}
+        allowed = {'result.properties', 'probe.json'} if control else {
+            'exit-code', 'cases.txt', 'result.properties', 'fixture.patch'}
         retained = {}
         if name in ('baseline', 'remodelled', 'profile-upgrade', 'greenfield', 'multi-workflow', 'extra-proven', 'crm'):
             folder, _ = review(name)
@@ -170,11 +178,26 @@ def evidence(directory, stage, record, build, invocation=None):
         data = {key: read_file(path / key, MAX_METADATA) for key in present & allowed}
         require(invocation or retained.items() <= data.items(), 'Missing or changed profile evidence')
         data.update(retained)
-        passed = data.get('cases.txt', b'').splitlines()
-        require(data['exit-code'].strip() == str(code).encode() and len(passed) == len(set(passed)) == tests
-                and all(line.strip() for line in passed), 'Missing exit or passing tests: ' + name)
+        if not control:
+            passed = data.get('cases.txt', b'').splitlines()
+            require(data['exit-code'].strip() == str(code).encode() and len(passed) == len(set(passed)) == tests
+                    and all(line.strip() for line in passed), 'Missing exit or passing tests: ' + name)
         if status in ('pass', 'fail'):
-            check_report(name, case, data['result.properties'], record, seen)
+            report = check_report(name, case, data['result.properties'], record, seen)
+            if name in PACKAGE_CONTROLS.values():
+                require(re.fullmatch('[0-9a-f]{64}', report['application']) and report['application'] not in controls.values(),
+                        'Invalid packaging control: ' + name)
+                controls[name] = report['application']
+            if control:
+                mutation = report['application']
+                proof = json.loads(data['probe.json'], object_pairs_hook=unique_object)
+                require(not present.intersection({'exit-code', 'cases.txt'}) and case['control'] == control
+                        and case['run'] == cases[control]['run'] and case['detail'].startswith('SK008:')
+                        and re.fullmatch('[0-9a-f]{64}', mutation) and mutation not in mutations
+                        and mutation not in controls.values()
+                        and proof == {'case': name, 'original': controls[control], 'mutation': mutation},
+                        'Wrong packaging probe: ' + name)
+                mutations.add(mutation)
         elif status == 'rejected' and tests:
             fresh_run(case['run'], seen)
             require(len(case['report']) == 64 and bytes.fromhex(case['report']).hex() == case['report']
@@ -201,6 +224,9 @@ def verify_qualification(directory, stage, record, build, checksum):
 def failure_case(path, name):
     """Never copy logs, exception text, commands, paths or arbitrary Maven properties into CI evidence."""
     status, rule, tests = CASES[name]
+    if name in PACKAGE_CONTROLS:
+        return {'case': name, 'category': 'conformance', 'reason': 'invalid-packaging-probe',
+                'expected': {'control': PACKAGE_CONTROLS[name], 'rule': rule, 'exit': None, 'tests': 0}}
     code = (path / 'exit-code').read_text().strip() if (path / 'exit-code').is_file() else ''
     log = (path / 'maven.log').read_text(errors='replace') if (path / 'maven.log').is_file() else ''
     rules = sorted(set(re.findall(r'\bSK00[1-9](?=[: ])', log)))
@@ -234,9 +260,12 @@ def failure_case(path, name):
 
 def record_failure(output, results, invocation, phase, code, error):
     # A gate may reject even complete-looking cases. Never reflect an exception's contents.
-    failed = [failure_case(results / name, name) for name in CASES
-              if (results / name).is_dir() and (not (results / name / 'cases.txt').exists()
-                                               or str(error).endswith(': ' + name))]
+    failed = []
+    for name in CASES:
+        path = results / name
+        marker = 'result.properties' if name in PACKAGE_CONTROLS else 'cases.txt'
+        if path.is_dir() and (not (path / marker).exists() or str(error).endswith(': ' + name)):
+            failed.append(failure_case(path, name))
     report = {'status': 'failed', 'phase': phase, 'invocation': invocation, 'consumer-exit': code, 'cases': failed,
               'category': 'evidence' if phase != 'consumer' else 'infrastructure' if not failed else 'case-failure'}
     transcript = results.parent / 'consumer.log'

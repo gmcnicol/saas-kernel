@@ -360,9 +360,26 @@ def rejected(name, target, log, details):
     return f'{GROUP}.ledgerling.{suite}.{failed.get("name")}: ' + ' '.join(details), run, proof.read_text()
 
 
+def package_listener(work, repository):
+    # Compile outside the consumer and load only in the two control Maven processes.
+    classes = work / 'package-listener'
+    api = repository / 'org/apache/maven'
+    jars = [api / f'maven-{module}/3.9.11/maven-{module}-3.9.11.jar'
+            for module in ('core', 'plugin-api', 'artifact', 'model')]
+    subprocess.run(['javac', '-proc:none', '-cp', os.pathsep.join(map(str, jars)), '-d', str(classes),
+                    str(ROOT / 'scripts/conformance/PackageProbes.java')], check=True)
+    descriptor = classes / 'META-INF/plexus/components.xml'
+    descriptor.parent.mkdir(parents=True)
+    descriptor.write_text('''<component-set><components><component>
+      <role>org.apache.maven.execution.MojoExecutionListener</role><role-hint>packaging-probes</role-hint>
+      <implementation>qualification.PackageProbes</implementation>
+    </component></components></component-set>''')
+    return classes
+
+
 def regression(work, output, version, identities, reactor, library):
     import conformance_fixtures as fixtures
-    from conformance_cases import CASES, REQUIRED_DETAILS, review_environment
+    from conformance_cases import CASES, PACKAGE_CONTROLS, REQUIRED_DETAILS, review_environment
 
     base = work / 'ledgerling'
     pipeline = work / 'pipeline'
@@ -371,6 +388,7 @@ def regression(work, output, version, identities, reactor, library):
     settings = work / 'settings.xml'
     settings.write_text('<settings/>\n')
     repository = work / 'local-repository'
+    listener = package_listener(work, repository)
     results = {}
 
     def run(name):
@@ -419,6 +437,11 @@ def regression(work, output, version, identities, reactor, library):
             command.append('-DskipTests')
         command.append('verify')
         env = dict(os.environ, MAVEN_BASEDIR=str(app), MAVEN_SKIP_RC='true', MAVEN_ARGS='')
+        probes = [probe for probe, control in PACKAGE_CONTROLS.items() if control == name]
+        if probes:
+            command.append(f'-Dmaven.ext.class.path={listener}')
+            env.update(PACKAGE_PROBES=','.join(probes), PROBE_OUTPUT=str(output),
+                       PROBE_SCRIPT=str(ROOT / 'scripts/conformance/change-package.py'))
         review_environment(env, name, flag == 'true')
         if name == 'profile-modified':
             modified = directory / 'changed-review'
@@ -466,8 +489,15 @@ def regression(work, output, version, identities, reactor, library):
                 require(not (repository / GROUP_PATH / CONTRACT).exists(), 'Ordinary adoption resolved the test library')
             elif name != 'crm':
                 check_boot(target, version, identities)
-            if name.startswith('package-') and rule:
-                require('Changed packaged ' in log, 'Packaging mutation did not execute')
+            for probe in probes:
+                directory_proof = output / probe
+                data = (directory_proof / 'result.properties').read_bytes()
+                diagnostic = (directory_proof / 'diagnostic.txt').read_text()
+                require(diagnostic.startswith('SK008:') and all(part in diagnostic for part in REQUIRED_DETAILS[probe]),
+                        f'{probe}: wrong packaging refusal')
+                results[probe] = dict(status='fail', rule='SK008', tests=0, exit=None, detail=diagnostic,
+                                      run=run_id, report=hashlib.sha256(data).hexdigest(), control=name)
+                print(f'{probe}: SK008 from {name} (no additional Maven lifecycle)', flush=True)
         names = []
         if name in ('skipped', 'stale'):
             require('Tests run:' not in log and bool(list((target / 'surefire-reports').glob('TEST-*.xml'))) == (name == 'stale'),
@@ -516,9 +546,9 @@ def regression(work, output, version, identities, reactor, library):
         crm = pool.submit(run, 'crm')
         run('remodelled')
         external = pool.submit(run, 'dependency-positive')
-        jobs = [pool.submit(run, name) for name in CASES
-                if name not in ('adoption', 'baseline', 'incremental-disabled', 'crm', 'remodelled', 'stale',
-                                'dependency-positive', 'dependency-project', 'dependency-history')]
+        scheduled = {'adoption', 'baseline', 'incremental-disabled', 'crm', 'remodelled', 'stale',
+                     'dependency-positive', 'dependency-project', 'dependency-history', *PACKAGE_CONTROLS}
+        jobs = [pool.submit(run, name) for name in CASES if name not in scheduled]
         try:
             external.result()
             jobs.extend(pool.submit(run, name) for name in ('dependency-project', 'dependency-history'))
@@ -573,7 +603,7 @@ def main():
                 digest, path = line.split()
                 require(digest == record['files'][Path(path).name] == release.digest((repository / path).read_bytes()),
                         'Consumer resolved bytes other than the verified staged artefacts')
-            payload = dict(schema=1, source=record['sha'], tree=record['tree'], invocation=str(args.invocation or uuid.uuid4()),
+            payload = dict(schema=2, source=record['sha'], tree=record['tree'], invocation=str(args.invocation or uuid.uuid4()),
                            receipt=release.digest((args.stage / 'release.json').read_bytes()), rules='SK001-SK009/' + version,
                            cases=results)
             (output / 'results.json').write_text(json.dumps(payload, sort_keys=True, indent=2) + '\n')

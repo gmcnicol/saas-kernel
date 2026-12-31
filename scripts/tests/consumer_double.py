@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 import uuid
 
-from conformance_cases import CASES, REQUIRED_DETAILS, review
+from conformance_cases import CASES, PACKAGE_CONTROLS, REQUIRED_DETAILS, review
 from evidence_double import proofs
 
 parser = argparse.ArgumentParser()
@@ -34,11 +34,22 @@ for name, (status, rule, tests) in CASES.items():
         (directory / 'maven.log').write_text('password=never-retain-this\n' + message)
         (directory / 'exit-code').write_text('0' if scenario == 'unexpected-pass' else '1')
         raise SystemExit('raw consumer output never-retain-this')
-    (directory / 'exit-code').write_text(str(code) + '\n')
-    (directory / 'cases.txt').write_text(''.join(f'Test.method{i}\n' for i in range(tests)))
+    control = PACKAGE_CONTROLS.get(name)
+    if control:
+        code = None
+        original = sha256(control.encode()).hexdigest()
+        mutation = sha256(name.encode()).hexdigest()
+        if scenario == 'duplicate-mutation' and name == 'package-removed':
+            mutation = sha256(b'package-changed').hexdigest()
+        if scenario == 'wrong-original':
+            original = 'f' * 64
+        (directory / 'probe.json').write_text(json.dumps(dict(case=name, original=original, mutation=mutation)))
+    else:
+        (directory / 'exit-code').write_text(str(code) + '\n')
+        (directory / 'cases.txt').write_text(''.join(f'Test.method{i}\n' for i in range(tests)))
     run = report = ''
     if status in ('pass', 'fail'):
-        run = str(uuid.uuid4())
+        run = cases[control]['run'] if control and scenario != 'wrong-probe-run' else str(uuid.uuid4())
         module = 'keep-in-touch-crm' if name == 'crm' else 'ledgerling'
         if scenario == 'reused-run' and name == 'remodelled':
             run = cases['baseline']['run']
@@ -51,7 +62,7 @@ for name, (status, rule, tests) in CASES.items():
         folder, pin = review(name)
         identity = dict(line.split('=', 1) for line in (folder / 'approval.properties').read_text().splitlines())
         fields.update({'profile.' + k: v for k, v in identity.items()})
-        fields.update({'profile.id': identity['profile'], 'profile.approval': pin, 'profile.claim': 'engineering-fixture-only', 'application': 'jar',
+        fields.update({'profile.id': identity['profile'], 'profile.approval': pin, 'profile.claim': 'engineering-fixture-only', 'application': mutation if control else sha256(name.encode()).hexdigest(),
                        'test-classpath': 'classpath', 'semantic-index': 'index'})
         if scenario == 'wrong-profile':
             fields['profile.approval'] = '0' * 64
@@ -73,10 +84,16 @@ for name, (status, rule, tests) in CASES.items():
         report = sha256(detail.encode()).hexdigest()
     cases[name] = {'exit': code, 'status': status, 'rule': rule, 'tests': tests, 'detail': detail,
                    'run': run, 'report': report}
+    if control:
+        cases[name]['control'] = control
 
-results = {'schema': 1, 'source': record['sha'], 'tree': record['tree'], 'invocation': args.invocation,
+results = {'schema': 2, 'source': record['sha'], 'tree': record['tree'], 'invocation': args.invocation,
            'receipt': sha256(receipt).hexdigest(), 'rules': rules, 'cases': cases}
-if scenario == 'skipped':
+if scenario == 'wrong-control':
+    cases['package-other-main']['control'] = 'baseline'
+elif scenario == 'fake-probe-exit':
+    cases['package-non-entry']['exit'] = 1
+elif scenario == 'skipped':
     del cases['history-false']
 elif scenario == 'failure':
     cases['baseline']['status'] = 'fail'

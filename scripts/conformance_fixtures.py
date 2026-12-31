@@ -314,21 +314,10 @@ model PracticeFilingSummary {
         with migration.open('a') as file:
             file.write('ALTER TABLE ledger_filing_projection ADD COLUMN extra_history text;\n')
         replace(app / TEST / 'StorageLifecycleTests.java', '373994361', '944362966')
-    elif name.startswith('package-'):
-        if name in ('package-second-main', 'package-other-main'):
-            (app / JAVA / 'OtherLauncher.java').write_text('''package io.github.gmcnicol.ledgerling;
+    elif name == 'package-second-main':
+        (app / JAVA / 'OtherLauncher.java').write_text('''package io.github.gmcnicol.ledgerling;
 
 public class OtherLauncher {
     public static void main(String[] args) {}
 }
 ''')
-            if name == 'package-second-main':
-                return
-        shutil.copyfile(Path(__file__).parent / 'conformance/change-package.py', app / 'change-package.py')
-        anchor = '<executions><execution><id>application-checksums</id>'
-        replace(app / 'pom.xml', anchor, '''<executions><execution><id>change-package</id><phase>pre-integration-test</phase>
-          <goals><goal>run</goal></goals><configuration><target>
-            <exec executable="python3" failonerror="true"><arg value="${project.basedir}/change-package.py"/>
-              <arg value="${project.build.directory}/${project.build.finalName}.jar"/>
-              <arg value="''' + name.removeprefix('package-') + '''"/></exec>
-          </target></configuration></execution><execution><id>application-checksums</id>''')

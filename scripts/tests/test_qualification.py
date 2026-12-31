@@ -67,6 +67,7 @@ class QualificationTests(PromotionFixture):
         for scenario in ('nonzero', 'failure', 'skipped', 'generic', 'wrong-exit', 'count-only', 'stale',
                          'partial-operation', 'wrong-scope', 'wrong-event-order', 'missing-exact', 'missing-checkpoint',
                          'wrong-history', 'short-proof', 'wrong-launcher', 'missing-isolation',
+                         'wrong-control', 'wrong-probe-run', 'wrong-original', 'duplicate-mutation', 'fake-probe-exit',
                          'wrong-profile', 'wrong-module', 'wrong-jar', 'wrong-invocation', 'wrong-receipt', 'reused-run', 'changed-stage'):
             with self.subTest(scenario=scenario):
                 self.qualify(scenario)
@@ -74,6 +75,20 @@ class QualificationTests(PromotionFixture):
                 self.assertEqual(json.loads(failure.read_text())['status'], 'failed')
                 failure.unlink()
                 failure.parent.rmdir()
+
+    def test_packaging_probes_share_only_their_control_and_never_claim_an_extra_test_run(self):
+        self.candidate('0.4.1')
+        self.qualify()
+        cases = json.loads((self.evidence / 'results.json').read_text())['cases']
+        probes = {name for name, case in cases.items() if 'control' in case}
+        self.assertEqual(probes, {'package-' + kind for kind in (
+            'non-entry', 'other-main', 'changed', 'removed', 'added', 'renamed', 'duplicate', 'policy', 'index', 'resource')})
+        for name in probes:
+            case = cases[name]
+            control = 'package-second-main' if name == 'package-other-main' else 'baseline'
+            self.assertEqual((case['control'], case['run'], case['exit'], case['tests']),
+                             (control, cases[control]['run'], None, 0))
+            self.assertEqual({p.name for p in (self.evidence / name).iterdir()}, {'probe.json', 'result.properties'})
 
     def test_only_original_exact_qualification_allows_retry_on_fresh_runner(self):
         self.candidate('0.4.1')

@@ -1,16 +1,17 @@
-"""Maven pre-integration-test hook for disposable, already tested Boot applications."""
+"""Mutate an independent copy of the fresh Boot control, never the control itself."""
+from hashlib import sha256
+import json
 from io import BytesIO
 from pathlib import Path
 import sys
 from zipfile import ZipFile
 
 
-def change(jar, variant):
+def change(jar, variant, copy):
     resources = {'policy': 'BOOT-INF/classes/authorisation/policies.cedar',
                  'resource': 'BOOT-INF/classes/application.properties',
                  'index': 'META-INF/saas-kernel/semantic-index.properties'}
-    replacement = jar.with_suffix('.changed')
-    with ZipFile(jar) as source, ZipFile(replacement, 'w') as dest:
+    with ZipFile(jar) as source, ZipFile(copy, 'x') as dest:
         library, = [n for n in source.namelist() if n.startswith('BOOT-INF/lib/spring-jdbc-')]
         launchers = {'non-entry': b'LedgerlingPresentation', 'other-main': b'OtherLauncher'}
         target = 'META-INF/MANIFEST.MF' if variant in launchers else resources.get(variant, library)
@@ -45,9 +46,12 @@ def change(jar, variant):
                 else:
                     raise ValueError(variant)
             dest.writestr(entry, data)
-    replacement.replace(jar)
     print(f'Changed packaged {target}: {variant}')
 
 
 if __name__ == '__main__':
-    change(Path(sys.argv[1]), sys.argv[2])
+    original, name, copy = Path(sys.argv[1]), sys.argv[2], Path(sys.argv[3])
+    change(original, name.removeprefix('package-'), copy)
+    proof = {'case': name, 'original': sha256(original.read_bytes()).hexdigest(),
+             'mutation': sha256(copy.read_bytes()).hexdigest()}
+    (copy.parent / 'probe.json').write_text(json.dumps(proof, sort_keys=True) + '\n')
