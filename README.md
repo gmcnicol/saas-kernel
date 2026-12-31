@@ -33,8 +33,11 @@ it does not itself publish or prove registry availability.**
 Full verification: `./mvnw --batch-mode clean verify`. From 0.4.0 the same-version
 `io.github.gmcnicol` artifacts are `saas-kernel`, `saas-kernel-taxi-generator`
 and, for test scope only, `saas-kernel-acceptance-contract`. Signed, immutable
-releases use [GitHub Packages and the main-merge pipeline](docs/releasing.md), with
-an empty-repository consumer proof before the release receipt is published.
+releases use the [build-once pipeline](docs/releasing.md). 0.4.0 is the first
+planned Maven Central release, alongside GitHub Packages. Publication remains
+blocked pending separate approval and proof against both registries.
+[MIT](LICENSE) applies to maintainer-owned material in this candidate; see
+[third-party notices](THIRD-PARTY-NOTICES.md) for exceptions and prior releases.
 See [0.4.0 opt-in conformance](docs/releases/0.4.0.md),
 [0.3.3 build-once promotion](docs/releases/0.3.3.md),
 [0.3.2 advisory regressions and qualification reconciliation](docs/releases/0.3.2.md),

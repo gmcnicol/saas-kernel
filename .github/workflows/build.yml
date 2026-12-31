@@ -131,7 +131,9 @@ jobs:
           sha256sum --check "$RUNNER_TEMP/application-jars.sha256"
       - name: Stage exact tested release bytes
         if: steps.version.outputs.release == 'true'
-        run: python3 scripts/release.py stage "$RUNNER_TEMP/kernel-release"
+        run: |
+          python3 scripts/release.py stage "$RUNNER_TEMP/kernel-release"
+          python3 scripts/check_distribution.py "$RUNNER_TEMP/kernel-release"
       - name: Qualify isolated consumers against the staged release
         id: qualification
         if: steps.version.outputs.release == 'true'

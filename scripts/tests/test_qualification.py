@@ -130,8 +130,12 @@ class QualificationWorkflowTests(unittest.TestCase):
             (build, ('clean install', 'scripts/release.py stage', 'scripts/qualification.py',
                      'steps.qualification.outputs.checksum', 'name: kernel-release-')),
             (publish, ('--for-publication', 'needs: version', 'scripts/promote.py', 'scripts/release.py verify ',
-                       'scripts/release.py probe', 'gh api --method POST', 'gpg --batch --import',
-                       'sign-and-deploy-file', 'verify-published', 'verify-published-consumer.py', 'gh release create')),
+                       'scripts/check_distribution.py', 'gpg --batch --import', 'Unexpected release signer',
+                       'central.py plan', 'scripts/release.py probe', 'gh api --method POST',
+                       'sign-and-deploy-file', 'verify-published', 'verify-published-consumer.py',
+                       'central.py submit', 'name: central-deployment-', 'central.py confirm',
+                       'central-published" --registry central', 'central-consumer" --registry central',
+                       'central.py finish', 'gh release create', 'gh release download', 'gh release edit')),
         ):
             offsets = [workflow.index(step) for step in order]
             self.assertEqual(offsets, sorted(offsets))

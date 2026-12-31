@@ -120,6 +120,11 @@
 
     <build>
         <resources>
+            <resource>
+                <directory>${project.basedir}/..</directory>
+                <targetPath>META-INF</targetPath>
+                <includes><include>LICENSE</include><include>LICENSE-APACHE</include><include>THIRD-PARTY-NOTICES.md</include></includes>
+            </resource>
             <resource><directory>src/main/resources</directory></resource>
             <resource><directory>src/main/resources-filtered</directory><filtering>true</filtering></resource>
             <resource><directory>${project.build.directory}/generated-native-resources</directory></resource>
@@ -162,6 +167,7 @@
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-antrun-plugin</artifactId>
                 <executions>
+                    <execution><id>javadoc-notices</id><phase>prepare-package</phase></execution>
                     <execution>
                         <id>build-prepared-cedar</id>
                         <phase>generate-resources</phase>
@@ -170,6 +176,10 @@
                             <exec executable="bash" failonerror="true">
                                 <arg value="${project.basedir}/native/build.sh"/>
                                 <arg value="${project.build.directory}/generated-native-resources"/>
+                            </exec>
+                            <exec executable="python3" failonerror="true">
+                                <arg value="${project.basedir}/native/notices.py"/>
+                                <arg value="${project.build.directory}/generated-native-resources/META-INF"/>
                             </exec>
                         </target></configuration>
                     </execution>

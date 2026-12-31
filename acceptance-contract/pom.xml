@@ -11,6 +11,13 @@
     <artifactId>saas-kernel-acceptance-contract</artifactId>
     <name>Kernel Acceptance Contract</name>
     <description>Java 25 Application acceptance contracts and JUnit listener for test scope only.</description>
+    <url>https://github.com/gmcnicol/saas-kernel</url>
+    <scm>
+        <connection>scm:git:https://github.com/gmcnicol/saas-kernel.git</connection>
+        <developerConnection>scm:git:ssh://git@github.com/gmcnicol/saas-kernel.git</developerConnection>
+        <url>https://github.com/gmcnicol/saas-kernel</url>
+        <tag>v${project.version}</tag>
+    </scm>
     <properties>
         <maven.compiler.release>25</maven.compiler.release>
         <maven.deploy.skip>true</maven.deploy.skip>
@@ -35,6 +42,14 @@
         </dependency>
     </dependencies>
     <build>
+        <resources>
+            <resource><directory>src/main/resources</directory></resource>
+            <resource>
+                <directory>${project.basedir}/..</directory>
+                <targetPath>META-INF</targetPath>
+                <includes><include>LICENSE</include><include>LICENSE-APACHE</include><include>THIRD-PARTY-NOTICES.md</include></includes>
+            </resource>
+        </resources>
         <plugins>
             <plugin>
                 <groupId>org.codehaus.mojo</groupId>
@@ -51,6 +66,7 @@
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-antrun-plugin</artifactId>
+                <executions><execution><id>javadoc-notices</id><phase>prepare-package</phase></execution></executions>
             </plugin>
         </plugins>
     </build>

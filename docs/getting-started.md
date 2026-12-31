@@ -14,7 +14,7 @@ consumer under `target/it/adoption`, resolving coordinates there, not reactor so
 classes. Failsafe starts its **packaged JAR**, asserts Kernel comes from the staged
 runtime JAR, and exercises real PostgreSQL 18/Cedar. The normal CI clean verify runs
 this too. No credentials, public publication or third released artifact are involved.
-For published coordinates and GitHub Maven authentication, see [releasing](releasing.md).
+For [anonymous Central adoption after 0.4.0 publication](releasing.md#anonymous-maven-central) or authenticated GitHub Packages, see the release guide.
 Do not infer registry availability from this staging proof.
 
 ## What lives where

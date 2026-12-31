@@ -3,6 +3,7 @@
 import base64
 from contextlib import redirect_stderr, redirect_stdout
 from io import BytesIO, StringIO
+import hashlib
 import importlib.util
 import http.client
 import json
@@ -593,13 +594,17 @@ class RegistryTests(RepositoryTest):
         self.credentials.start()
         self.addCleanup(self.credentials.stop)
 
-    def remote_payload(self):
+    def remote_payload(self, registry="github"):
+        base = ("https://repo.maven.apache.org/maven2" if registry == "central" else
+                "https://maven.pkg.github.com/gmcnicol/saas-kernel")
         result = {}
         for name, artifact in release.filenames(self.version).items():
-            url = (f"https://maven.pkg.github.com/gmcnicol/saas-kernel/io/github/gmcnicol/"
-                   f"{artifact}/{self.version}/{name}")
+            url = f"{base}/io/github/gmcnicol/{artifact}/{self.version}/{name}"
             result[url] = (self.directory / name).read_bytes()
             result[url + ".asc"] = b"detached signature verified by workflow GPG"
+            if self.version == "0.4.0":
+                result[url + ".sha1"] = hashlib.sha1(result[url], usedforsecurity=False).hexdigest().encode() + b"\n"
+                result[url + ".md5"] = hashlib.md5(result[url], usedforsecurity=False).hexdigest().encode()
         return result
 
     def test_previous_release_still_probes_only_sixteen_files(self):
@@ -613,13 +618,13 @@ class RegistryTests(RepositoryTest):
         self.assertEqual(len(http.requests), 16)
         self.assertFalse(any(release.CONTRACT in request.full_url for request in http.requests))
 
-    def test_empty_and_complete_require_all_twenty_four_exact_gets(self):
+    def test_empty_and_complete_probe_all_github_files_and_checksums(self):
         for payload, state in (({}, "empty"), (self.remote_payload(), "complete")):
             with self.subTest(state=state):
                 http = FakeHTTP(payload)
                 with patch.object(release, "registry_opener", return_value=http):
                     self.assertEqual(release.probe(self.root, self.directory), {"state": state})
-                self.assertEqual(len(http.requests), 24)
+                self.assertEqual(len(http.requests), 48)
                 self.assertEqual({request.full_url for request in http.requests}, set(self.remote_payload()))
                 self.assertTrue(all(request.get_method() == "GET" for request in http.requests))
                 self.assertEqual(http.timeout, 30)
@@ -628,10 +633,51 @@ class RegistryTests(RepositoryTest):
                     self.assertNotIn("Authorization", request.headers)
                     self.assertEqual(request.unredirected_hdrs["Authorization"], auth)
 
+    def test_github_requires_sha1_even_when_md5_is_unavailable(self):
+        payload = self.remote_payload()
+        with patch.object(release, "registry_opener", return_value=FakeHTTP(payload)):
+            del payload[next(url for url in payload if url.endswith(".md5"))]
+            with self.assertRaisesRegex(release.ReleaseError, "partial"):
+                release.probe(self.root, self.directory)
+            for url in list(payload):
+                if url.endswith(".md5"):
+                    del payload[url]
+            self.assertEqual(release.probe(self.root, self.directory), {"state": "complete"})
+            del payload[next(url for url in payload if url.endswith(".sha1"))]
+            with self.assertRaisesRegex(release.ReleaseError, "partial"):
+                release.probe(self.root, self.directory)
+
+    def test_required_sidecar_absence_is_pollable_but_not_complete(self):
+        downloads = self.base / "downloads"
+        for registry, suffix in (("central", ".md5"), ("central", ".sha1"), ("github", ".sha1")):
+            payload = self.remote_payload(registry)
+            url = next(url for url in payload if release.CONTRACT in url and url.endswith(".pom" + suffix))
+            del payload[url]
+            with self.subTest(url=url), patch.object(release, "registry_opener", return_value=FakeHTTP(payload)):
+                files = dict(release.registry_files(self.root, self.directory, registry))
+                self.assertIsNone(files[url.rsplit("/", 1)[1]])
+                with self.assertRaisesRegex(release.ReleaseError, "partial"):
+                    release.probe(self.root, self.directory, registry)
+                with self.assertRaisesRegex(release.ReleaseError, "incomplete"):
+                    release.verify_published(self.root, self.directory, downloads, registry)
+                self.assertFalse(downloads.exists())
+
+    def test_wrong_checksum_fails_even_with_matching_originals(self):
+        downloads = self.base / "downloads"
+        for registry in ("github", "central"):
+            for suffix in (".sha1", ".md5"):
+                payload = self.remote_payload(registry)
+                url = next(url for url in payload if url.endswith("-sources.jar" + suffix))
+                payload[url] = next(data for key, data in payload.items() if key.endswith(".pom" + suffix))
+                with self.subTest(url=url), patch.object(release, "registry_opener", return_value=FakeHTTP(payload)):
+                    with self.assertRaisesRegex(release.ReleaseError, "checksum"):
+                        release.verify_published(self.root, self.directory, downloads, registry)
+                    self.assertFalse(downloads.exists())
+
     def test_partial_original_signature_only_and_collision_fail(self):
         complete = self.remote_payload()
         url = next(url for url in complete if release.CONTRACT in url)
-        cases = [{url: complete[url]}, {url + ".asc": b"signature"},
+        cases = [{url: complete[url]}, {url + ".asc": b"signature"}, {url + ".sha1": complete[url + ".sha1"]},
                  {k: v for k, v in complete.items() if release.CONTRACT not in k},
                  {**complete, url: 404}, {**complete, url + ".asc": 404},
                  {**complete, url: b"collision"}, {**complete, url + ".asc": b""}]
@@ -669,18 +715,34 @@ class RegistryTests(RepositoryTest):
         opener.assert_not_called()
 
     def test_fresh_download_has_exact_originals_and_signatures_only(self):
-        payload = self.remote_payload()
-        http = FakeHTTP(payload)
-        downloads = self.base / "downloads"
-        with patch.object(release, "registry_opener", return_value=http):
-            self.assertEqual(release.verify_published(self.root, self.directory, downloads), {"state": "complete"})
-        self.assertEqual(len(list(downloads.iterdir())), 24)
-        for url, data in payload.items():
-            self.assertEqual((downloads / url.rsplit("/", 1)[1]).read_bytes(), data)
-        with patch.object(release, "registry_opener") as opener:
-            with self.assertRaises(release.ReleaseError):
-                release.verify_published(self.root, self.directory, downloads)
-            opener.assert_not_called()
+        for registry in ("github", "central"):
+            payload = self.remote_payload(registry)
+            http = FakeHTTP(payload)
+            downloads = self.base / registry
+            with self.subTest(registry=registry), patch.object(release, "registry_opener", return_value=http):
+                self.assertEqual(release.verify_published(self.root, self.directory, downloads, registry),
+                                 {"state": "complete"})
+                self.assertEqual({request.full_url for request in http.requests}, set(payload))
+                if registry == "central":
+                    self.assertTrue(all(request.get_header("Authorization") is None for request in http.requests))
+                expected = {url.rsplit("/", 1)[1]: data for url, data in payload.items()
+                            if not url.endswith((".sha1", ".md5"))}
+                self.assertEqual(len(expected), 24)
+                self.assertEqual({p.name: p.read_bytes() for p in downloads.iterdir()}, expected)
+            with patch.object(release, "registry_opener") as opener:
+                with self.assertRaises(release.ReleaseError):
+                    release.verify_published(self.root, self.directory, downloads, registry)
+                opener.assert_not_called()
+
+    def test_central_cli_needs_no_credentials(self):
+        http = FakeHTTP(self.remote_payload("central"))
+        with patch.dict(os.environ, {}, clear=True), patch.object(release, "ROOT", self.root), \
+                patch.object(release, "registry_opener", return_value=http):
+            for args in (["probe", str(self.directory)],
+                         ["verify-published", str(self.directory), str(self.base / "downloads")]):
+                with self.subTest(args=args), redirect_stdout(StringIO()) as stdout:
+                    self.assertEqual(release.main([*args, "--registry", "central"]), 0)
+                    self.assertEqual(json.loads(stdout.getvalue()), {"state": "complete"})
 
     def test_download_cannot_mutate_the_staged_payload(self):
         with patch.object(release, "registry_opener") as opener:
@@ -723,7 +785,8 @@ class RegistryTests(RepositoryTest):
                 redirected = handler.redirect_request(original, None, 302, "Found", {}, url)
                 self.assertEqual(redirected.full_url, url)
                 self.assertIsNone(redirected.get_header("Authorization"))
-        for url in ("http://example.invalid/file", "file:///tmp/local", "https://user:pass@example.invalid/file"):
+        for url in ("http://example.invalid/file", "file:///tmp/local", "https://user:pass@example.invalid/file",
+                    "https://@example.invalid/file"):
             with self.subTest(url=url), self.assertRaises(release.ReleaseError):
                 handler.redirect_request(original, None, 302, "Found", {}, url)
         self.assertTrue(any(isinstance(handler, release.HTTPSRedirect) for handler in release.registry_opener().handlers))

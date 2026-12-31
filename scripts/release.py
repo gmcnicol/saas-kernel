@@ -35,6 +35,8 @@ PATCH = "kernel/native/patches/prepared-condition.patch"
 MAX_FILE = 256 * 1024 * 1024
 MAX_METADATA = 2 * 1024 * 1024
 MAX_SIGNATURE = 64 * 1024
+REGISTRIES = {"github": "https://maven.pkg.github.com/gmcnicol/saas-kernel",
+              "central": "https://repo.maven.apache.org/maven2"}
 NS = {"m": "http://maven.apache.org/POM/4.0.0"}
 SEMVER = re.compile(
     r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
@@ -411,7 +413,7 @@ def verify(root, directory):
 class HTTPSRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, request, fp, code, msg, headers, newurl):
         target = urllib.parse.urlsplit(newurl)
-        require(target.scheme == "https" and target.hostname and not target.username and not target.password,
+        require(target.scheme == "https" and target.hostname and target.username is None and target.password is None,
                 "Unsafe registry redirect")
         # Authorization is an unredirected header, including on same-host redirects.
         return super().redirect_request(request, fp, code, msg, headers, newurl)
@@ -421,12 +423,13 @@ def registry_opener():
     return urllib.request.build_opener(HTTPSRedirect())
 
 
-def fetch(opener, url, limit):
-    actor, token = os.environ.get("GITHUB_ACTOR"), os.environ.get("GITHUB_TOKEN")
-    require(actor and token, "GITHUB_ACTOR and GITHUB_TOKEN are required")
+def fetch(opener, url, limit, authenticated=True):
     request = urllib.request.Request(url, method="GET")
-    auth = base64.b64encode((actor + ":" + token).encode()).decode("ascii")
-    request.add_unredirected_header("Authorization", "Basic " + auth)
+    if authenticated:
+        actor, token = os.environ.get("GITHUB_ACTOR"), os.environ.get("GITHUB_TOKEN")
+        require(actor and token, "GITHUB_ACTOR and GITHUB_TOKEN are required")
+        auth = base64.b64encode((actor + ":" + token).encode()).decode("ascii")
+        request.add_unredirected_header("Authorization", "Basic " + auth)
     try:
         with opener.open(request, timeout=30) as response:
             require(response.status == 200, "Unexpected registry response")
@@ -445,32 +448,52 @@ def fetch(opener, url, limit):
         raise ReleaseError("Registry connection failed") from None
 
 
-def registry_files(root, directory):
+def registry_files(root, directory, registry="github"):
+    require(registry in REGISTRIES, "Unrecognised registry")
     record = verify(root, directory)
+    version = record["version"]
+    algorithms = ("sha1", "md5") if CONTRACT in artifacts(version) else ()
+    github = registry == "github"
+    github_md5 = []
     opener = registry_opener()
-    for name, artifact in filenames(record["version"]).items():
-        url = ("https://maven.pkg.github.com/gmcnicol/saas-kernel/io/github/gmcnicol/"
-               + artifact + "/" + record["version"] + "/" + name)
-        original = fetch(opener, url, (Path(directory) / name).stat().st_size)
-        require(original is None or digest(original) == record["files"][name], "Registry collision: original hash mismatch")
+    for name, artifact in filenames(version).items():
+        url = f"{REGISTRIES[registry]}/io/github/gmcnicol/{artifact}/{version}/{name}"
+        qualified = read_file(Path(directory) / name)
+        require(digest(qualified) == record["files"][name], "Staged original changed during verification")
+        original = fetch(opener, url, len(qualified), authenticated=github)
+        require(original is None or original == qualified, "Registry collision: original hash mismatch")
         yield name, original
-        signature = fetch(opener, url + ".asc", MAX_SIGNATURE)
+        signature = fetch(opener, url + ".asc", MAX_SIGNATURE, authenticated=github)
         require(signature is None or bool(signature), "Empty registry signature")
         yield name + ".asc", signature
+        for algorithm in algorithms:
+            suffix = "." + algorithm
+            checksum = fetch(opener, url + suffix, 128, authenticated=github)
+            if github and algorithm == "md5":
+                # GitHub may not serve MD5; never accept a partially served set.
+                github_md5.append(checksum is not None)
+                if checksum is None:
+                    continue
+            if checksum is not None:
+                expected = hashlib.new(algorithm, qualified, usedforsecurity=False).hexdigest().encode("ascii")
+                require(checksum.strip().lower() == expected, "Registry checksum mismatch: " + name + suffix)
+            yield name + suffix, checksum
+    require(not any(github_md5) or all(github_md5), "Registry is partial: incomplete GitHub MD5 set")
 
 
-def probe(root, directory):
-    present = [data is not None for _, data in registry_files(root, directory)]
+def probe(root, directory, registry="github"):
+    present = [data is not None for _, data in registry_files(root, directory, registry)]
     require(all(present) or not any(present), "Registry is partial; refusing overwrite")
     return {"state": "complete" if all(present) else "empty"}
 
 
-def verify_published(root, directory, download_directory):
+def verify_published(root, directory, download_directory, registry="github"):
     destination = external_directory(root, download_directory, new=True)
     require(not destination.is_relative_to(Path(directory).resolve()), "Downloads must be outside the staged payload")
-    payload = dict(registry_files(root, directory))
+    payload = dict(registry_files(root, directory, registry))
     require(all(data is not None for data in payload.values()), "Published release is incomplete")
-    write_payload(destination, payload)
+    write_payload(destination, {name: data for name, data in payload.items()
+                                if name.endswith((".jar", ".pom", ".asc"))})
     return {"state": "complete"}
 
 
@@ -485,14 +508,18 @@ def main(argv=None):
         command.add_argument("directory")
         if name == "verify-published":
             command.add_argument("download_directory")
+        if name in {"probe", "verify-published"}:
+            command.add_argument("--registry", choices=REGISTRIES, default="github")
     args = parser.parse_args(argv)
     try:
         if args.command == "check-version":
             result = check_version(ROOT, args.base_sha, for_publication=args.for_publication)
         elif args.command == "verify-published":
-            result = verify_published(ROOT, args.directory, args.download_directory)
+            result = verify_published(ROOT, args.directory, args.download_directory, args.registry)
+        elif args.command == "probe":
+            result = probe(ROOT, args.directory, args.registry)
         else:
-            result = {"stage": stage, "verify": verify, "probe": probe}[args.command](ROOT, args.directory)
+            result = {"stage": stage, "verify": verify}[args.command](ROOT, args.directory)
         print(json.dumps(result, sort_keys=True))
         return 0
     except ReleaseError as error:

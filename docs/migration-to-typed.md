@@ -65,5 +65,11 @@ part of this change. See ADR 0001 and the [generator reference](taxi-generator.m
 
 The [adoption command](getting-started.md) proves matching **staged packaged**
 artifacts with both independent fixture shapes and public behaviours. It does not
-publish to Central. After the first stable release, compatibility policy and binary
-API tooling use that released baseline. No fictitious pre-release baseline is retained now.
+publish to Central. The [release pipeline](releasing.md) compares against the
+last completed release (0.3.3 for the 0.4.0 candidate).
+
+For a populated 0.4.0 schema upgrade, stop new admissions. Keep the original
+Semantic Pack active across the schema migration and restart. Drain pending work
+under that pack and verify zero live work before changing packs. Scaling to zero
+does not drain a queue. A checksum change can discard pending input. This is not
+blue-green pack compatibility; see [the qualification limits](conformance-profiles.md).

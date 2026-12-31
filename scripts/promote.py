@@ -97,6 +97,8 @@ def promote(directory):
     if os.environ.get('GITHUB_OUTPUT'):
         with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
             output.write('build_sha=' + build_sha + '\n')
+            if CONTRACT in artifacts(record['version']):
+                output.write('qualification=' + checksum + '\n')
             output.write('artifacts=' + ' '.join(artifacts(record['version'])) + '\n')
     return {'main_sha': source['sha'], 'build_sha': build_sha, 'tree': source['tree'],
             'build_run_id': run['id'], 'artifact': artifact['name'], 'version': record['version']}
