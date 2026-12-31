@@ -48,6 +48,15 @@ assert new ProcessBuilder(command.dropRight(2) + ['generate-sources']).directory
 taxi.text = originalTaxi
 assert new ProcessBuilder(command.dropRight(2) + ['compile']).directory(basedir).inheritIO().start().waitFor() == 0
 
+// Expected javac diagnostics must not become GitHub failure annotations on a passing build.
+def expectCompileFailure = { File source ->
+    def process = new ProcessBuilder(command.dropRight(2) + ['compile']).directory(basedir)
+            .redirectErrorStream(true).start()
+    def output = process.inputStream.getText('UTF-8')
+    assert process.waitFor() != 0 && output.contains(source.name + ':[') : output
+    println "Confirmed expected compiler rejection: ${source.name}"
+}
+
 // A descriptor cannot carry another generated binding's value in a clean consumer.
 def wrong = new File(basedir, 'src/main/java/example/WrongCapability.java')
 wrong.text = '''package example;
@@ -57,7 +66,7 @@ class WrongCapability {
     TypedCapability<ManageCustomer> wrong = new TypedCapability<>(ManageCustomer.TYPE, new ChangeCustomer("wrong"));
 }
 '''
-assert new ProcessBuilder(command.dropRight(2) + ['compile']).directory(basedir).inheritIO().start().waitFor() != 0
+expectCompileFailure(wrong)
 wrong.delete()
 
 def wrongRead = new File(basedir, 'src/main/java/example/WrongRead.java')
@@ -73,7 +82,7 @@ class WrongRead {
     }
 }
 '''
-assert new ProcessBuilder(command.dropRight(2) + ['compile']).directory(basedir).inheritIO().start().waitFor() != 0
+expectCompileFailure(wrongRead)
 wrongRead.delete()
 
 // Each final-disclosure misuse must fail independently, without relying on another error.
@@ -87,7 +96,7 @@ wrongRead.delete()
 import example.bindings.customer.crm.*;
 import io.github.gmcnicol.kernel.application.*;
 class WrongDisclosure { ''' + misuse + ' }'
-    assert new ProcessBuilder(command.dropRight(2) + ['compile']).directory(basedir).inheritIO().start().waitFor() != 0
+    expectCompileFailure(wrongDisclosure)
     wrongDisclosure.delete()
 }
 
@@ -97,6 +106,6 @@ unsafeRead.text = '''package example;
 import example.bindings.customer.crm.*;
 class UnsafeRead { Object parent = CustomerRead.READ_DETAILS; Object list = CustomerRead.READ_CHILDREN; }
 '''
-assert new ProcessBuilder(command.dropRight(2) + ['compile']).directory(basedir).inheritIO().start().waitFor() != 0
+expectCompileFailure(unsafeRead)
 unsafeRead.delete()
 assert new ProcessBuilder(command.dropRight(2) + ['clean', 'compile']).directory(basedir).inheritIO().start().waitFor() == 0
