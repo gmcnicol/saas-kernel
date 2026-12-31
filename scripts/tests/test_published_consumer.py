@@ -121,6 +121,7 @@ class PublishedConsumerTests(unittest.TestCase):
                 else:
                     log += 'Kernel conformance: checked'
                     report.write_text(body + 'status=pass\norigin=pinned\nverified-cases=3\n' +
+                                      'boot.start-class=io.github.gmcnicol.ledgerling.LedgerlingApplication\n' +
                                       (repo.parent / 'identities.properties').read_text())
             for suite, cases in tests.items():
                 (reports / f'TEST-{suite}.xml').write_text(

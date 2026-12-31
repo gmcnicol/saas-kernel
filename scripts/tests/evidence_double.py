@@ -47,7 +47,9 @@ def proofs(fields, pins, scenario=''):
             events = pins['events.' + action].split(',')
             if scenario != 'missing-exact':
                 fields['caller-proof.' + action] = (scope + '|' + ','.join(events)
-                        + '|caller-exact|transaction,actor,rollback,commit,receipts,replay,conflict,erasure')
+                        + '|caller-exact|transaction,actor,rollback,commit,receipts,replay,conflict,queued-isolation,erasure')
+            if scenario == 'missing-isolation':
+                fields['caller-proof.' + action] = fields['caller-proof.' + action].replace('queued-isolation,', '')
             if scenario == 'wrong-event-order':
                 events.reverse()
         else:

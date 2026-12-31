@@ -248,10 +248,13 @@ public class OwnershipProbe {
             var sample = app.samples().getFirst();
             String tenant = java.util.UUID.randomUUID().toString();
             app.seed(db, sample, tenant, java.util.UUID.randomUUID().toString());
-            var owners = new StorageOwnership(db, app.scope(), sample, tenant, java.util.List.of(app.scope()));
-            db.execute("CREATE TABLE parallel_copy (encoded text)");
-            db.update("INSERT INTO parallel_copy SELECT reverse(request_id) FROM ledger_filing_projection WHERE tenant_id = ?", tenant);
-            owners.verify(db, true, false);
+            var id = java.util.UUID.randomUUID();
+            db.update("INSERT INTO ledger_record VALUES (?, 'unrelated')", id);
+            // Take both snapshots after the write: only the encoded value, not a table change, distinguishes them.
+            new StorageOwnership(db, app.scope(), sample, tenant, java.util.List.of(app.scope())).verify(db, true, false);
+            db.update("UPDATE ledger_record SET reference = (SELECT reverse(request_id) FROM ledger_filing_projection "
+                    + "WHERE tenant_id = ?) WHERE id = ?", tenant, id);
+            new StorageOwnership(db, app.scope(), sample, tenant, java.util.List.of(app.scope())).verify(db, true, false);
         });
     }
 }
@@ -312,6 +315,15 @@ model PracticeFilingSummary {
             file.write('ALTER TABLE ledger_filing_projection ADD COLUMN extra_history text;\n')
         replace(app / TEST / 'StorageLifecycleTests.java', '373994361', '944362966')
     elif name.startswith('package-'):
+        if name in ('package-second-main', 'package-other-main'):
+            (app / JAVA / 'OtherLauncher.java').write_text('''package io.github.gmcnicol.ledgerling;
+
+public class OtherLauncher {
+    public static void main(String[] args) {}
+}
+''')
+            if name == 'package-second-main':
+                return
         shutil.copyfile(Path(__file__).parent / 'conformance/change-package.py', app / 'change-package.py')
         anchor = '<executions><execution><id>application-checksums</id>'
         replace(app / 'pom.xml', anchor, '''<executions><execution><id>change-package</id><phase>pre-integration-test</phase>

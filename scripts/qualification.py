@@ -44,6 +44,8 @@ def check_report(name, case, data, record, seen):
                         ('application', 'purpose', 'authority', 'version', 'provenance', 'from', 'until')),
                 'Wrong profile or approval: ' + name)
     if case['status'] == 'pass':
+        require(report.get('boot.start-class') == GROUP + '.ledgerling.LedgerlingApplication',
+                'Wrong tested launcher: ' + name)
         check_operations(name, report, properties(profile))
     else:
         diagnostic = report['diagnostic']
@@ -64,7 +66,7 @@ def check_operations(name, report, pins):
         pairs = [(route, key.removeprefix('operations.')) for key, value in pins.items()
                  if key.startswith('operations.') for route in value.split(',')]
         exact = {'caller-proof.' + action: pins['owner.' + action].split('|')[0] + '|' + pins['events.' + action]
-                 + '|caller-exact|transaction,actor,rollback,commit,receipts,replay,conflict,erasure'
+                 + '|caller-exact|transaction,actor,rollback,commit,receipts,replay,conflict,queued-isolation,erasure'
                  for _, action in pairs}
         for key, value in pins.items():
             if key.startswith(('history.', 'scope.', 'operations.', 'events.')):

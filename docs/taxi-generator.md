@@ -62,6 +62,9 @@ Use `verify`, not `package`, to execute the check.
   reviewed ownership, upgrades, pending and applied values, history and erasure.
 - **SK008:** compare tested classes and resources with the final plain or Spring
   Boot JAR. Match producer bytes to the active reactor or supplied digests.
+  For Boot executables, annotate the concrete opt-in storage suite with
+  `@SpringBootTest(classes = MyApplication.class, useMainMethod = SpringBootTest.UseMainMethod.ALWAYS)`.
+  Use the single class named by `Start-Class`, not an inferred test configuration.
 - **SK009:** reconcile required contracts, protected HTTP routes, dynamic test
   cases and current JUnit Platform events with Surefire/Failsafe results.
   Missing, duplicate, skipped, changed or stale required proof fails verification.

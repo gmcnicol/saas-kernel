@@ -35,7 +35,7 @@ final class DependencyCheck {
     static Map<Path, String> verify(MavenProject project, MavenSession session, List<Artifact> pluginArtifacts,
                                     Artifact kernel, Properties index, Properties report) throws IOException, MojoFailureException {
         Path jar = project.getArtifact().getFile().toPath();
-        String boot = PackageCheck.bootVersion(jar);
+        String boot = PackageCheck.bootVersion(jar, report);
         var packager = project.getPlugin(BOOT_PLUGIN);
         if (boot == null && packager != null && packager.getExecutions().stream().anyMatch(e -> e.getGoals().contains("repackage"))) {
             throw mismatch("missing Spring Boot executable output");

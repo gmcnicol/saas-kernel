@@ -66,7 +66,7 @@ class QualificationTests(PromotionFixture):
         self.candidate('0.4.1')
         for scenario in ('nonzero', 'failure', 'skipped', 'generic', 'wrong-exit', 'count-only', 'stale',
                          'partial-operation', 'wrong-scope', 'wrong-event-order', 'missing-exact', 'missing-checkpoint',
-                         'wrong-history', 'short-proof',
+                         'wrong-history', 'short-proof', 'wrong-launcher', 'missing-isolation',
                          'wrong-profile', 'wrong-module', 'wrong-jar', 'wrong-invocation', 'wrong-receipt', 'reused-run', 'changed-stage'):
             with self.subTest(scenario=scenario):
                 self.qualify(scenario)

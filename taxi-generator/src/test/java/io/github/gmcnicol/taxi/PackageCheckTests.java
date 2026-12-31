@@ -9,6 +9,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Properties;
 import java.util.zip.CRC32;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
@@ -147,9 +148,50 @@ class PackageCheckTests {
         reject(contents, classes, libraries, loader);
     }
 
+    public static class Launcher {
+        public static void main(String[] args) {}
+    }
+
+    public static class WrongSignature {
+        public static void main() {}
+        public void main(String[] args) {}
+    }
+
+    @Test void bootLauncherRejectsANonEntryClass() throws Exception {
+        var report = new Properties();
+        assertEquals("4.1.0", PackageCheck.bootVersion(bootJar(Launcher.class), report));
+        assertEquals(Launcher.class.getName(), report.getProperty("boot.start-class"));
+        for (var type : new Class<?>[]{getClass(), WrongSignature.class}) {
+            Path jar = bootJar(type);
+            var failure = assertThrows(MojoFailureException.class, () -> PackageCheck.bootVersion(jar, report));
+            assertTrue(failure.getMessage().startsWith("SK008:"));
+            assertTrue(failure.getMessage().contains(type.getName() + " must declare public static void main(String[])"));
+            assertEquals(PackageCheck.sha256(jar), report.getProperty("application"));
+        }
+    }
+
+    private Path bootJar(Class<?> type) throws Exception {
+        String start = type.getName();
+        String path = start.replace('.', '/') + ".class";
+        String manifest = """
+                Manifest-Version: 1.0
+                Main-Class: org.springframework.boot.loader.launch.JarLauncher
+                Start-Class: %s
+                Spring-Boot-Version: 4.1.0
+                Spring-Boot-Classes: BOOT-INF/classes/
+                Spring-Boot-Lib: BOOT-INF/lib/
+                Spring-Boot-Classpath-Index: BOOT-INF/classpath.idx
+
+                """.formatted(start);
+        try (var bytes = type.getResourceAsStream("/" + path)) {
+            return archive(Map.of("META-INF/MANIFEST.MF", manifest.getBytes(UTF_8),
+                    "BOOT-INF/classes/" + path, bytes.readAllBytes()));
+        }
+    }
+
     @Test void launcherManifestCannotExtendAPlainClasspath() throws Exception {
         Path jar = jar(Map.of("META-INF/MANIFEST.MF", "Manifest-Version: 1.0\nClass-Path: untested.jar\n\n"));
-        assertThrows(MojoFailureException.class, () -> PackageCheck.bootVersion(jar));
+        assertThrows(MojoFailureException.class, () -> PackageCheck.bootVersion(jar, new Properties()));
     }
 
     private String hash(String value) throws Exception {

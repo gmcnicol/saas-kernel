@@ -22,6 +22,9 @@ import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 import java.util.zip.ZipInputStream;
 import org.apache.maven.plugin.MojoFailureException;
+import org.objectweb.asm.ClassReader;
+import org.objectweb.asm.Opcodes;
+import org.objectweb.asm.tree.ClassNode;
 
 /** Compare the final Application, in both directions, with the files used by the test JVM. */
 final class PackageCheck {
@@ -30,7 +33,6 @@ final class PackageCheck {
 
     static void verify(Path jar, Path classes, Map<String, String> libraries, Map<String, String> loader,
                        Properties index, Properties report) throws IOException, MojoFailureException {
-        report.setProperty("application", sha256(jar));
         compare(jar, classes, libraries, loader);
         report.setProperty("semantic-index", sha256(classes.resolve(ConformanceMojo.INDEX)));
         for (String key : index.stringPropertyNames()) {
@@ -49,7 +51,8 @@ final class PackageCheck {
         }
     }
 
-    static String bootVersion(Path jar) throws IOException, MojoFailureException {
+    static String bootVersion(Path jar, Properties report) throws IOException, MojoFailureException {
+        report.setProperty("application", sha256(jar));
         try (var zip = new JarFile(jar.toFile(), false)) {
             if (zip.getManifest() == null) throw mismatch("missing JAR manifest");
             var attributes = zip.getManifest().getMainAttributes();
@@ -60,11 +63,24 @@ final class PackageCheck {
             if (version == null && zip.stream().noneMatch(e -> e.getName().startsWith("BOOT-INF/"))) return null;
             String start = attributes.getValue("Start-Class");
             if (version == null || !"org.springframework.boot.loader.launch.JarLauncher".equals(main)
-                    || start == null || zip.getEntry(BOOT + start.replace('.', '/') + ".class") == null
                     || !BOOT.equals(attributes.getValue("Spring-Boot-Classes"))
                     || !LIB.equals(attributes.getValue("Spring-Boot-Lib"))
                     || !"BOOT-INF/classpath.idx".equals(attributes.getValue("Spring-Boot-Classpath-Index"))) {
                 throw mismatch("unsupported Spring Boot launcher layout");
+            }
+            if (start == null || !javax.lang.model.SourceVersion.isName(start)) throw mismatch("missing or invalid Start-Class");
+            report.setProperty("boot.start-class", start);
+            var entry = zip.getJarEntry(BOOT + start.replace('.', '/') + ".class");
+            if (entry == null) throw mismatch("missing Start-Class " + start);
+            var type = new ClassNode();
+            try (var in = zip.getInputStream(entry)) {
+                new ClassReader(in).accept(type, ClassReader.SKIP_CODE | ClassReader.SKIP_DEBUG);
+            }
+            int required = Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC;
+            if (!type.name.equals(start.replace('.', '/')) || type.methods.stream().noneMatch(method ->
+                    method.name.equals("main") && method.desc.equals("([Ljava/lang/String;)V")
+                    && (method.access & (required | Opcodes.ACC_NATIVE | Opcodes.ACC_ABSTRACT)) == required)) {
+                throw mismatch("Start-Class " + start + " must declare public static void main(String[])");
             }
             return version;
         }

@@ -55,11 +55,11 @@ final class ContractProof {
                     if (!key.startsWith("action.")) continue;
                     var action = index.getProperty(key).split("\\|");
                     exact.put(action[0], action[1] + "|" + report.getProperty("profile.events." + action[0])
-                            + "|caller-exact|transaction,actor,rollback,commit,receipts,replay,conflict,erasure");
+                            + "|caller-exact|transaction,actor,rollback,commit,receipts,replay,conflict,queued-isolation,erasure");
                 }
             }
             var expected = ContractCases.expected(library, tests, build, required, mappings, operations,
-                    exact.isEmpty() ? "" : exact.toString());
+                    exact.isEmpty() ? "" : exact.toString(), report.getProperty("boot.start-class"));
             String sites = operations.values().stream().flatMap(List::stream).map(OperationProof.Required::site)
                     .collect(java.util.stream.Collectors.joining("; "));
             String context = sites.isEmpty() ? "" : " for " + sites;

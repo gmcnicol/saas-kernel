@@ -51,6 +51,9 @@ ENABLED = 135
 CASES = {
     'adoption': ('disabled', '', 5),
     'baseline': ('pass', '', ENABLED),
+    'package-second-main': ('pass', '', ENABLED),
+    'package-non-entry': ('fail', 'SK008', ENABLED),
+    'package-other-main': ('fail', 'SK008', ENABLED),
     'incremental-disabled': ('disabled', '', ORDINARY),
     'presentation': ('pass', '', ENABLED),
     'remodelled': ('pass', '', ENABLED + 1),
@@ -87,6 +90,9 @@ CASES = {
     'migration-tamper': ('rejected', 'SK007', ENABLED - 1),
 }
 REQUIRED_DETAILS = {
+    'package-non-entry': ('Start-Class', 'LedgerlingPresentation', 'public static void main(String[])'),
+    'package-other-main': ('Start-Class', 'expected=io.github.gmcnicol.ledgerling.LedgerlingApplication',
+                           'actual=io.github.gmcnicol.ledgerling.OtherLauncher'),
     'history-tamper': ('invalid historical rows for V1', 'restore the pinned synthetic predecessor'),
     'multi-cross-scope': ('packProjector', 'writes ledger_filing_change', 'PROJECTOR', 'isolate the canonical mutation'),
     'multi-unproved': ('mismatched JUnit evidence', 'ShippingActions.ship', 'accept-worker'),
@@ -107,7 +113,7 @@ REQUIRED_DETAILS = {
     'direct-projector': ('ExtraOperation.bypass', 'TypedEventProjector.project', 'use Kernel evaluation'),
     'eligibility': ('ExtraOperation.decide', 'TypedApplicabilityPolicy.isApplicable', 'use Kernel evaluation'),
     'unresolved': ('ExtraOperation.run', 'Runnable.run', 'bind an inspected implementation'),
-    'second-owner': ('parallel_copy.encoded', 'retain one canonical value'),
+    'second-owner': ('public.ledger_record.reference', 'retain one canonical value'),
     'extra-route': ('GET /presentation/extra',),
     'denial-body': ('denial', 'body'),
     'denial-header': ('unexpected response header',),

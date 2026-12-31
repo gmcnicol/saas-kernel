@@ -81,9 +81,16 @@ final class OperationProof {
                     && call.target().desc().equals("(Ljava/lang/String;Ljava/util/UUID;L" + APP + "Principal;Ljava/time/Instant;L"
                             + APP + "ProjectionType;)L" + APP + "TypedPresentationEnvelope;");
             if (!call.target().owner().equals(APP + "Kernel") || !(worker || present)) throw missing(site);
+            String projection = scoped && present ? application.descriptor(call.argument(4), "TYPE", "PROJECTION") : null;
+            if (scoped && present && projection == null) throw missing(site + " presentation projection");
             for (String name : active) {
-                if (scoped && !routes.get(name).contains(route)) continue;
                 var action = actions.get(name);
+                if (scoped) {
+                    // Generic acceptance takes any active Action. Presentation is bounded by its generated Projection.
+                    boolean reachable = worker || action[1].equals(projection);
+                    if (routes.get(name).contains(route) != reachable) throw missing(site + " " + name + " route assignment");
+                    if (!reachable) continue;
+                }
                 String handler = factories.get("HANDLER:" + name);
                 if (action == null || handler == null || !scoped && action[3].contains(",")) throw missing(site + " " + name);
                 String policy = factories.get("APPLICABILITY:" + name);

@@ -36,13 +36,15 @@ class OperationProofTests {
                 @java.lang.annotation.Retention(java.lang.annotation.RetentionPolicy.RUNTIME)
                 public @interface GetMapping { String[] value(); String[] produces() default {}; }
                 """);
+        var post = Files.writeString(work.resolve("PostMapping.java"), Files.readString(mapping).replace("GetMapping", "PostMapping"));
         var source = Files.writeString(work.resolve("Controller.java"), """
                 package bindings.demo;
                 import org.springframework.web.bind.annotation.GetMapping;
+                import org.springframework.web.bind.annotation.PostMapping;
                 import io.github.gmcnicol.kernel.application.*;
                 import io.github.gmcnicol.kernel.semanticpack.*;
                 class Book {}
-                class State {}
+                class State { static ProjectionType<?, State> TYPE; }
                 class Booked { static EventType<Booked> TYPE; }
                 class Actions { static ActionType<State, Book, Booked> BOOK; }
                 class Controller {
@@ -58,12 +60,12 @@ class OperationProofTests {
                     TypedEventProjector<State, Booked> projector() {
                         return Actions.BOOK.bindProjector(Booked.TYPE, transition -> {});
                     }
-                    @GetMapping("/records") Object list() { return kernel.present(null, null, null, null, null); }
+                    @GetMapping("/records") Object list() { return kernel.present(null, null, null, null, State.TYPE); }
                     %s
                 }
                 """.formatted(addition));
         assertEquals(0, ToolProvider.getSystemJavaCompiler().run(null, null, null,
-                "-proc:none", "-d", classes.toString(), mapping.toString(), source.toString()));
+                "-proc:none", "-d", classes.toString(), mapping.toString(), post.toString(), source.toString()));
         var app = new ApplicationChecks(index, "bindings");
         app.verify(classes);
         return app;
@@ -97,6 +99,29 @@ class OperationProofTests {
         }
         var conditional = controller(extra.replace("(\"/more\")", "(value=\"/more\", produces={\"text/plain\",\"text/html\"})"));
         assertTrue(assertThrows(MojoFailureException.class, conditional::protectedRoutes).getMessage().startsWith("SK006:"));
+    }
+
+    @Test void scopedReviewCannotDropARouteThatCanDispatchTheAction() throws Exception {
+        var app = controller("""
+                @PostMapping("/submit") Object submit() {
+                    return kernel.accept(null,null,null,null,registry.decodeJson(null,null,1,null,null,null));
+                }
+                """);
+        var report = new Properties();
+        report.setProperty("profile.schema", "2");
+        report.setProperty("profile.scope.demo.State", "records,history,id,applied");
+        report.setProperty("profile.events.demo.Actions.book", "demo.Booked");
+        report.setProperty("semantic-pack.checksum", "pack");
+        report.setProperty("authorisation.checksum", "bundle");
+        report.setProperty("operation.0.roles", "readState:fixture");
+        report.setProperty("operation.0.target", "records");
+        report.setProperty("operation.1.roles", "saveCandidate:fixture");
+        report.setProperty("operation.1.target", "history");
+        report.setProperty("profile.operations.demo.Actions.book", "GET /records,POST /submit");
+        assertEquals(2, OperationProof.required(app, index, report).size());
+        report.setProperty("profile.operations.demo.Actions.book", "POST /submit");
+        var failure = assertThrows(MojoFailureException.class, () -> OperationProof.required(app, index, report));
+        assertTrue(failure.getMessage().contains("GET /records") && failure.getMessage().contains("demo.Actions.book route assignment"));
     }
 
     @Test void anAddedWorkerCannotBorrowTheExistingWorkflowContract() throws Exception {

@@ -25,7 +25,8 @@ import org.testcontainers.postgresql.PostgreSQLContainer;
 
 @EnabledIfSystemProperty(named = "kernel.conformance", matches = "(?i)true")
 @Testcontainers
-@SpringBootTest(properties = "management.otlp.metrics.export.enabled=false")
+@SpringBootTest(classes = LedgerlingApplication.class, useMainMethod = SpringBootTest.UseMainMethod.ALWAYS,
+        properties = "management.otlp.metrics.export.enabled=false")
 class StorageLifecycleTests implements StorageLifecycleContract {
     @Container static final PostgreSQLContainer postgres = cluster();
     @Autowired Kernel kernel;

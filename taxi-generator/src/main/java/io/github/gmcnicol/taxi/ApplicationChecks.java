@@ -363,7 +363,7 @@ final class ApplicationChecks {
         return actions.get(field.owner + "." + field.name);
     }
 
-    private String descriptor(Set<AbstractInsnNode> values, String fieldName, String role) {
+    String descriptor(Set<AbstractInsnNode> values, String fieldName, String role) {
         if (values.size() != 1 || !(values.iterator().next() instanceof FieldInsnNode field)
                 || field.getOpcode() != GETSTATIC || !field.name.equals(fieldName) || !role.equals(roles.get(field.owner))
                 || !generated.contains(field.owner + ".class")) return null;

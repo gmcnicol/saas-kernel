@@ -12,7 +12,8 @@ def change(jar, variant):
     replacement = jar.with_suffix('.changed')
     with ZipFile(jar) as source, ZipFile(replacement, 'w') as dest:
         library, = [n for n in source.namelist() if n.startswith('BOOT-INF/lib/spring-jdbc-')]
-        target = resources.get(variant, library)
+        launchers = {'non-entry': b'LedgerlingPresentation', 'other-main': b'OtherLauncher'}
+        target = 'META-INF/MANIFEST.MF' if variant in launchers else resources.get(variant, library)
         if source.namelist().count(target) != 1:
             raise ValueError(f'Expected one {target}')
         for entry in source.infolist():
@@ -20,7 +21,15 @@ def change(jar, variant):
             if entry.filename == target:
                 if variant == 'removed':
                     continue
-                if variant in resources:
+                if variant in launchers:
+                    prefix = b'Start-Class: io.github.gmcnicol.ledgerling.'
+                    original = prefix + b'LedgerlingApplication\r\n'
+                    replacement_class = launchers[variant]
+                    if data.count(original) != 1 or ('BOOT-INF/classes/io/github/gmcnicol/ledgerling/'
+                                                    + replacement_class.decode() + '.class') not in source.namelist():
+                        raise ValueError('Expected Ledgerling launcher and compiled replacement')
+                    data = data.replace(original, prefix + replacement_class + b'\r\n')
+                elif variant in resources:
                     data += b'\n# modified after tests\n'
                 elif variant == 'changed':
                     nested = BytesIO(data)

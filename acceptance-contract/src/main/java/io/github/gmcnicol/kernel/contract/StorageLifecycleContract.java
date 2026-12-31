@@ -245,6 +245,11 @@ public interface StorageLifecycleContract {
         var actor = db.queryForObject("SELECT principal_type, principal_id FROM kernel.typed_action_offer WHERE tenant_id=? AND id=?",
                 (row, n) -> new Principal(row.getString(1), row.getString(2)), tenant, offer);
         var tx = storageTransactions();
+        // Queue the same Action for another tenant before measuring the caller-owned transaction.
+        String other = UUID.randomUUID().toString();
+        seed(db, sample, other, subject);
+        var queued = kernel().accept(offer(sample, other, subject), UUID.randomUUID(), sample.payload());
+        assertEquals(IntentStatus.PENDING, queued.status());
         UUID id = UUID.randomUUID();
         Instant at = Instant.now();
         var action = sample.payload().actionType();
@@ -263,7 +268,6 @@ public interface StorageLifecycleContract {
                 "kernel.typed_event", events.size(), "kernel.typed_projected_state", events.size(),
                 "public." + scope.history(), 1), "public." + scope.projection());
         history(db, sample, tenant, id, true);
-        owners.verify(db, true, true);
         assertEquals(1L + events.size(), db.queryForObject("SELECT state_version FROM " + scope.projection()
                 + " WHERE tenant_id=? AND " + scope.subject() + "=?", Long.class, tenant, subject));
         StorageUpgrade.references(db, id, sample, tenant, "caller commit", subject);
@@ -272,11 +276,19 @@ public interface StorageLifecycleContract {
         assertThrows(IntentConflictException.class, () -> tx.commit(() ->
                 kernel().execute(tenant, actor, offer, id, sample.payload(), at.plusSeconds(1))));
         committed.expect(Map.of());
+        history(db, sample, other, queued.id(), false);
+        assertTrue(kernel().findIntentEvents(other, queued.id()).isEmpty(), "SK009: exact execution processed unrelated work");
+        var processed = kernel().processNext(Instant.now()).orElseThrow();
+        assertEquals(queued.id(), processed.id(), "SK009: leave unrelated work for the worker");
+        assertEquals(IntentStatus.SUCCEEDED, processed.status());
+        history(db, sample, other, queued.id(), true);
+        erase(db, sample, other, subject);
+        owners.verify(db, true, true);
         erase(db, sample, tenant, subject);
         owners.verify(db, false, false);
         StorageUpgrade.references(db, id, sample, tenant, "caller erasure", subject);
         return action.projectionType().qualifiedName() + "|" + String.join(",", events)
-                + "|caller-exact|transaction,actor,rollback,commit,receipts,replay,conflict,erasure";
+                + "|caller-exact|transaction,actor,rollback,commit,receipts,replay,conflict,queued-isolation,erasure";
     }
 
     @Test
@@ -467,6 +479,7 @@ public interface StorageLifecycleContract {
         kernel().accept(offer(sample, tenant, "subject"), id, sample.payload());
         assertEquals(id, kernel().processNext(Instant.now()).orElseThrow().id());
         extract(db, sample, "other", id, null);
+        rejects("SK007", "erasure at public." + scope().projection(), () -> owners.verify(db, false, false));
         new TransactionTemplate(new DataSourceTransactionManager(db.getDataSource())).executeWithoutResult(tx -> {
             tx.setRollbackOnly();
             db.execute("ALTER TABLE " + scope().history() + " DISABLE ROW LEVEL SECURITY");

@@ -62,6 +62,8 @@ for name, (status, rule, tests) in CASES.items():
         else:
             pins = dict(line.split('=', 1) for line in (folder / 'profile.properties').read_text().splitlines()
                         if line and not line.startswith('#'))
+            fields['boot.start-class'] = ('other.Launcher' if scenario == 'wrong-launcher' else
+                                          'io.github.gmcnicol.ledgerling.LedgerlingApplication')
             proofs(fields, pins, scenario)
         data = ''.join(f'{k}={v}\n' for k, v in fields.items()).replace(':', r'\:').encode()
         (directory / 'result.properties').write_bytes(data)

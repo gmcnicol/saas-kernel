@@ -15,6 +15,7 @@ import java.util.zip.ZipFile;
 import org.apache.maven.plugin.MojoFailureException;
 import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.Opcodes;
+import org.objectweb.asm.Type;
 import org.objectweb.asm.tree.ClassNode;
 import org.objectweb.asm.tree.MethodNode;
 
@@ -27,11 +28,11 @@ final class ContractCases {
     static Map<String, Map<String, Case>> expected(Path library, Path tests, Path build, Set<String> required,
             String mappings, Map<String, List<OperationProof.Required>> operations)
             throws IOException, MojoFailureException {
-        return expected(library, tests, build, required, mappings, operations, "");
+        return expected(library, tests, build, required, mappings, operations, "", null);
     }
 
     static Map<String, Map<String, Case>> expected(Path library, Path tests, Path build, Set<String> required,
-            String mappings, Map<String, List<OperationProof.Required>> operations, String exact)
+            String mappings, Map<String, List<OperationProof.Required>> operations, String exact, String startClass)
             throws IOException, MojoFailureException {
         if (!Files.isDirectory(tests)) throw new MojoFailureException("SK009: missing Application test classes");
         var classes = new HashMap<String, ClassNode>();
@@ -62,6 +63,9 @@ final class ContractCases {
                     if (name.startsWith(PACKAGE) && name.endsWith("Contract")) {
                         parent = contract(library, jar, name);
                         missing.remove(name.substring(PACKAGE.length()));
+                        if (startClass != null && name.equals(PACKAGE + "StorageLifecycleContract")) {
+                            verifyLauncher(type, startClass);
+                        }
                         String observed = name.equals(PACKAGE + "HttpRouteContract")
                                 ? observations(type, missing, mappings, operations) : "";
                         for (var method : parent.methods) {
@@ -93,6 +97,29 @@ final class ContractCases {
                     + (missing.isEmpty() ? "no contract cases found" : missing));
         }
         return expected;
+    }
+
+    // The mandatory, run-bound storage suite must boot through main, not just load a configuration.
+    private static void verifyLauncher(ClassNode suite, String startClass) throws MojoFailureException {
+        if (suite.visibleAnnotations != null) for (var annotation : suite.visibleAnnotations) {
+            if (!annotation.desc.equals("Lorg/springframework/boot/test/context/SpringBootTest;")
+                    || annotation.values == null) continue;
+            String tested = null;
+            boolean always = false;
+            for (int i = 0; i < annotation.values.size(); i += 2) {
+                var value = annotation.values.get(i + 1);
+                if ("classes".equals(annotation.values.get(i)) && value instanceof List<?> classes
+                        && classes.size() == 1 && classes.getFirst() instanceof Type type) tested = type.getClassName();
+                if ("useMainMethod".equals(annotation.values.get(i)) && value instanceof String[] mode)
+                    always = "ALWAYS".equals(mode[1]);
+            }
+            if (always && tested != null) {
+                PackageCheck.check("Start-Class tested by " + suite.name.replace('/', '.'), tested, startClass);
+                return;
+            }
+        }
+        throw PackageCheck.mismatch("test Start-Class " + startClass + " in " + suite.name.replace('/', '.')
+                + " with @SpringBootTest(classes = Application.class, useMainMethod = SpringBootTest.UseMainMethod.ALWAYS)");
     }
 
     private static String observations(ClassNode type, Set<String> missing, String mappings,

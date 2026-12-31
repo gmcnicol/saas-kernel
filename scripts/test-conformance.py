@@ -315,6 +315,8 @@ def check_result(target, evidence, log, code, flag, rule, write, identities):
     if not rule:
         require('origin=pinned' in result.splitlines() and all(
             f'{k}={v}' in result.splitlines() for k, v in identities.items()), 'Wrong producer identities')
+        require('boot.start-class=io.github.gmcnicol.ledgerling.LedgerlingApplication' in result.splitlines(),
+                'Expected the tested Ledgerling launcher')
         require(re.search(r'^verified-cases=[1-9]\d*$', result, re.M), 'No verified contract cases')
     if evidence.name == 'remodelled' or write:
         check_project(result, evidence)
@@ -464,7 +466,7 @@ def regression(work, output, version, identities, reactor, library):
                 require(not (repository / GROUP_PATH / CONTRACT).exists(), 'Ordinary adoption resolved the test library')
             elif name != 'crm':
                 check_boot(target, version, identities)
-            if name.startswith('package-'):
+            if name.startswith('package-') and rule:
                 require('Changed packaged ' in log, 'Packaging mutation did not execute')
         names = []
         if name in ('skipped', 'stale'):
