@@ -56,6 +56,32 @@ class DependencyCheckTests {
         assertEquals("container-provided", report.getProperty("dependency.2.role"));
     }
 
+    @Test void byteBuddyCoreMustComeFromItsOwnRuntimeArtifact() throws Exception {
+        String type = "net/bytebuddy/jar/asm/AnnotationVisitor.class";
+        var core = dependency("net.bytebuddy", "byte-buddy", "runtime", type);
+        dependency("net.bytebuddy", "byte-buddy-agent", "test", "net/bytebuddy/agent/ByteBuddyAgent.class");
+        assertEquals("net.bytebuddy:byte-buddy:1", collect(true).get(core.getFile().toPath()));
+        assertEquals(hash("byte-buddy"), libraries.get("byte-buddy.jar"));
+        assertEquals("net.bytebuddy:byte-buddy:1", collect(false).get(core.getFile().toPath()));
+
+        Path copy = work.resolve("classes").resolve(type);
+        Files.createDirectories(copy.getParent());
+        Files.createFile(copy);
+        assertThrows(MojoFailureException.class, () -> collect(true));
+        Files.delete(copy);
+        dependency("other", "runtime", type);
+        assertThrows(MojoFailureException.class, () -> collect(true));
+    }
+
+    @Test void byteBuddyDoesNotPermitAgentsOrTestOnlyClasses() throws Exception {
+        dependency("net.bytebuddy", "byte-buddy", "runtime", "net/bytebuddy/agent/builder/AgentBuilder.class");
+        collect(true);
+        for (String entry : List.of("net/bytebuddy/agent/ByteBuddyAgent.class", "test/Only.class")) {
+            dependency("net.bytebuddy", "byte-buddy", "runtime", entry);
+            assertThrows(MojoFailureException.class, () -> collect(true), entry);
+        }
+    }
+
     @Test void changedTestDependencyChangesTheForkFingerprintEvenWhenNotPackaged() throws Exception {
         collect(true);
         String before = report.getProperty("test-classpath");
@@ -188,9 +214,13 @@ class DependencyCheckTests {
     private String hash(String name) throws Exception { return PackageCheck.sha256(work.resolve(name + ".jar")); }
 
     private Artifact dependency(String name, String scope, String file) throws Exception {
+        return dependency("org.example", name, scope, file);
+    }
+
+    private Artifact dependency(String group, String name, String scope, String file) throws Exception {
         var handler = new DefaultArtifactHandler("jar");
         handler.setAddedToClasspath(true);
-        var artifact = new DefaultArtifact("org.example", name, "1", scope, "jar", null, handler);
+        var artifact = new DefaultArtifact(group, name, "1", scope, "jar", null, handler);
         Path path = work.resolve(name + ".jar");
         var manifest = new Manifest();
         manifest.getMainAttributes().putValue("Manifest-Version", "1.0");

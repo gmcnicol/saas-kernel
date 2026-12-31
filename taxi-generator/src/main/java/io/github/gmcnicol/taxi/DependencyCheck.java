@@ -162,6 +162,7 @@ final class DependencyCheck {
         var hashes = new HashSet<String>();
         var testClasses = new HashSet<String>();
         var production = new ArrayList<Path>();
+        Path byteBuddyCore = null;
         int number = 0;
         for (Artifact artifact : artifacts) {
             Path path = jarFile(artifact);
@@ -190,6 +191,9 @@ final class DependencyCheck {
                 String coordinate = artifact.getGroupId() + ":" + artifact.getArtifactId() + ":" + artifact.getVersion();
                 if (artifact.hasClassifier()) coordinate += ":" + artifact.getClassifier();
                 runtime.put(path, coordinate);
+                // Hibernate uses Byte Buddy at runtime. Its agent and copies in other artifacts are not core.
+                if ("net.bytebuddy".equals(artifact.getGroupId()) && "byte-buddy".equals(artifact.getArtifactId())
+                        && !artifact.hasClassifier()) byteBuddyCore = path;
             }
         }
         for (Path file : production) {
@@ -201,7 +205,7 @@ final class DependencyCheck {
                     if (entry.isDirectory() && entry.getSize() == 0) continue;
                     if (!seen.add(entry.getName())) throw mismatch("duplicate entry in " + file.getFileName() + ": " + entry.getName());
                     try (var in = jar.getInputStream(entry)) {
-                        checkProduction(entry.getName(), in, testClasses);
+                        checkProduction(entry.getName(), in, testClasses, file.equals(byteBuddyCore));
                     }
                 }
             }
@@ -209,7 +213,7 @@ final class DependencyCheck {
         try (var files = Files.walk(classes)) {
             for (Path file : files.filter(Files::isRegularFile).toList()) {
                 String name = classes.relativize(file).toString().replace('\\', '/');
-                try (var in = Files.newInputStream(file)) { checkProduction(name, in, testClasses); }
+                try (var in = Files.newInputStream(file)) { checkProduction(name, in, testClasses, false); }
             }
         }
         if (runtime.remove(jarFile(kernel)) == null) throw mismatch("missing Kernel runtime dependency");
@@ -255,7 +259,7 @@ final class DependencyCheck {
         return name.endsWith(".class") && !name.endsWith("module-info.class");
     }
 
-    private static void checkProduction(String name, InputStream input, Set<String> testClasses)
+    private static void checkProduction(String name, InputStream input, Set<String> testClasses, boolean byteBuddyCore)
             throws IOException, MojoFailureException {
         var in = new BufferedInputStream(input);
         in.mark(4);
@@ -273,7 +277,9 @@ final class DependencyCheck {
         }
         if (isClass(name) && (testClasses.contains(name) || name.startsWith("io/github/gmcnicol/kernel/contract/")
                 || name.startsWith("org/junit/") || name.startsWith("org/assertj/") || name.startsWith("org/opentest4j/")
-                || name.startsWith("org/apiguardian/") || name.startsWith("net/bytebuddy/"))) {
+                || name.startsWith("org/apiguardian/")
+                || (name.startsWith("net/bytebuddy/") && !byteBuddyCore)
+                || (name.startsWith("net/bytebuddy/agent/") && !name.startsWith("net/bytebuddy/agent/builder/")))) {
             throw mismatch("test-only dependency class " + name);
         }
     }
