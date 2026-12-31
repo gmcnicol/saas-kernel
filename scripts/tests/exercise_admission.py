@@ -20,7 +20,7 @@ def main():
         base = Path(tmp)
         control, check = synthetic_control(base, args.identities.read_bytes(), 'workflows/1.2')
         app = base / 'candidate'
-        harness['consumer'](app, ET.parse(ROOT / 'pom.xml').getroot(), '0.4.0')
+        harness['consumer'](app, ET.parse(ROOT / 'pom.xml').getroot(), '0.4.1')
         workflows(app, True)
         result = launcher.admit(app, MODULE, control, args.maven, args.repository, check)
         print('Synthetic Application check passed; not an admission receipt. Report SHA-256:', result['report'])
