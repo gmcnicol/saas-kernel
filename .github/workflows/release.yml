@@ -29,13 +29,13 @@ jobs:
         id: version
         env:
           BASE_SHA: ${{ github.event.before }}
-        run: python3 scripts/release.py check-version "$BASE_SHA"
+        run: python3 scripts/release.py check-version "$BASE_SHA" --for-publication
 
   publish:
     needs: version
     if: github.repository == 'gmcnicol/saas-kernel' && github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.version.outputs.release == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 90
     permissions:
       actions: read
       contents: write
@@ -58,11 +58,36 @@ jobs:
           java-version: '25.0.4'
           cache: maven
           server-id: github
-      - name: Promote the successful pre-merge artifact without rebuilding
+      - name: Verify the pre-merge qualification and promote without rebuilding
         id: candidate
         run: python3 scripts/promote.py "$RUNNER_TEMP/kernel-release"
       - name: Verify exact source and artifact receipt
-        run: python3 scripts/release.py verify "$RUNNER_TEMP/kernel-release"
+        run: |
+          python3 scripts/release.py verify "$RUNNER_TEMP/kernel-release"
+          python3 scripts/check_distribution.py "$RUNNER_TEMP/kernel-release"
+          echo "QUALIFICATION=${{ steps.candidate.outputs.qualification }}" >> "$GITHUB_ENV"
+      - name: Require both publishers and the authorised signer before reserving a tag
+        env:
+          CENTRAL_TOKEN_USERNAME: ${{ secrets.CENTRAL_TOKEN_USERNAME }}
+          CENTRAL_TOKEN_PASSWORD: ${{ secrets.CENTRAL_TOKEN_PASSWORD }}
+          MAVEN_GPG_PRIVATE_KEY: ${{ secrets.MAVEN_GPG_PRIVATE_KEY }}
+          MAVEN_GPG_PASSPHRASE: ${{ secrets.MAVEN_GPG_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          for variable in CENTRAL_TOKEN_USERNAME CENTRAL_TOKEN_PASSWORD MAVEN_GPG_PRIVATE_KEY MAVEN_GPG_PASSPHRASE GITHUB_TOKEN GITHUB_ACTOR; do
+            [[ "${!variable:-}" =~ [^[:space:]] ]] || { echo "Missing required release credential: $variable"; exit 1; }
+          done
+          install -d -m 700 "$GNUPGHOME"
+          expected=$(tr -d '\r\n' < .github/release-key.fingerprint)
+          test "$expected" = 54C48E9BA81FE545D6122FB6B84C400A7E633730
+          public=$(gpg --batch --with-colons --show-keys .github/release-key.asc | awk -F: '$1 == "fpr" {print $10}')
+          test "$public" = "$expected"
+          printf '%s' "$MAVEN_GPG_PRIVATE_KEY" | gpg --batch --import
+          actual=$(gpg --batch --with-colons --list-secret-keys | awk -F: '$1 == "fpr" {print $10}')
+          test "$actual" = "$expected" || { echo 'Unexpected release signer'; exit 1; }
+      - name: Reconcile Central state before registry or tag mutation
+        id: plan
+        run: python3 scripts/central.py plan
       - name: Check immutable registry state and reserve the tag
         id: registry
         env:
@@ -78,22 +103,15 @@ jobs:
             test "$state" = empty || { echo 'Registry artifacts have no matching source reservation.'; exit 1; }
             gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" -f "ref=refs/tags/v$VERSION" -f "sha=$BUILD_SHA" > /dev/null
           fi
-      - name: Import only the authorised release signer
-        env:
-          MAVEN_GPG_PRIVATE_KEY: ${{ secrets.MAVEN_GPG_PRIVATE_KEY }}
-        run: |
-          install -d -m 700 "$GNUPGHOME"
-          printf '%s' "$MAVEN_GPG_PRIVATE_KEY" | gpg --batch --import
-          actual=$(gpg --batch --with-colons --list-secret-keys | awk -F: '$1 == "fpr" {print $10}')
-          expected=$(tr -d '\r\n' < .github/release-key.fingerprint)
-          test "$actual" = "$expected"
       - name: Sign and publish tested bytes without rebuilding
         if: steps.registry.outputs.state == 'empty'
         env:
           MAVEN_GPG_PASSPHRASE: ${{ secrets.MAVEN_GPG_PASSPHRASE }}
+          ARTIFACTS: ${{ steps.candidate.outputs.artifacts }}
         run: |
           cp -a "$RUNNER_TEMP/kernel-release" "$RUNNER_TEMP/signing-input"
-          for artifact in saas-kernel saas-kernel-taxi-generator; do
+          read -ra artifacts <<< "${ARTIFACTS:?}"
+          for artifact in "${artifacts[@]}"; do
             base="$RUNNER_TEMP/signing-input/$artifact-$VERSION"
             ./mvnw --batch-mode --no-transfer-progress -N -Prelease \
               org.apache.maven.plugins:maven-gpg-plugin:3.2.8:sign-and-deploy-file \
@@ -109,22 +127,85 @@ jobs:
           done
       - name: Prove a fresh consumer from registry coordinates
         run: python3 scripts/verify-published-consumer.py "$RUNNER_TEMP/kernel-release" "$RUNNER_TEMP/registry-consumer"
+      - name: Submit verified GitHub bytes to Central once
+        if: steps.plan.outputs.resume == 'false'
+        env:
+          CENTRAL_TOKEN_USERNAME: ${{ secrets.CENTRAL_TOKEN_USERNAME }}
+          CENTRAL_TOKEN_PASSWORD: ${{ secrets.CENTRAL_TOKEN_PASSWORD }}
+        run: python3 scripts/central.py submit
+      - name: Retain deployment identity before waiting for publication
+        if: steps.plan.outputs.resume == 'false'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: central-deployment-${{ github.run_id }}
+          path: ${{ runner.temp }}/deployment.json
+          retention-days: 30
+          if-no-files-found: error
+      - name: Confirm exact Portal deployment and public propagation
+        env:
+          CENTRAL_TOKEN_USERNAME: ${{ secrets.CENTRAL_TOKEN_USERNAME }}
+          CENTRAL_TOKEN_PASSWORD: ${{ secrets.CENTRAL_TOKEN_PASSWORD }}
+        run: python3 scripts/central.py confirm
+      - name: Independently verify Maven Central downloads and signatures
+        run: |
+          python3 scripts/release.py verify-published "$RUNNER_TEMP/kernel-release" "$RUNNER_TEMP/central-published" --registry central
+          for file in "$RUNNER_TEMP/central-published"/*.asc; do
+            gpg --batch --verify "$file" "${file%.asc}"
+          done
+      - name: Prove anonymous Maven Central adoption and opt-in conformance
+        env:
+          GITHUB_TOKEN: ''
+          GH_TOKEN: ''
+        run: python3 scripts/verify-published-consumer.py "$RUNNER_TEMP/kernel-release" "$RUNNER_TEMP/central-consumer" --registry central
+      - name: Reconcile and retain both registry proofs
+        run: python3 scripts/central.py finish
+      - name: Retain the combined consumer and publication receipt
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: publication-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/publication.json
+          retention-days: 30
+          if-no-files-found: error
       - name: Publish versioned source and provenance receipt
         env:
           BUILD_SHA: ${{ steps.candidate.outputs.build_sha }}
           MAVEN_GPG_PASSPHRASE: ${{ secrets.MAVEN_GPG_PASSPHRASE }}
         run: |
+          set -euo pipefail
           stage="$RUNNER_TEMP/kernel-release"
-          for file in release.json kernel-adoption.properties SHA256SUMS; do
-            printf '%s\n' "$MAVEN_GPG_PASSPHRASE" | gpg --batch --pinentry-mode loopback --passphrase-fd 0 \
-              --armor --detach-sign --output "$RUNNER_TEMP/$file.asc" "$stage/$file"
+          tag="v$VERSION"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha)" = "$BUILD_SHA"
+          files=("$stage/release.json" "$stage/kernel-adoption.properties" "$stage/SHA256SUMS" "$RUNNER_TEMP/publication.json")
+          if ! gh release view "$tag" --json isDraft > "$RUNNER_TEMP/release-state" 2> "$RUNNER_TEMP/release-error"; then
+            grep -q 'release not found' "$RUNNER_TEMP/release-error" || { echo 'Cannot establish release state'; exit 1; }
+            assets=(.github/release-key.asc)
+            for file in "${files[@]}"; do
+              signature="$RUNNER_TEMP/$(basename "$file").asc"
+              printf '%s\n' "$MAVEN_GPG_PASSPHRASE" | gpg --batch --pinentry-mode loopback --passphrase-fd 0 \
+                --armor --detach-sign --output "$signature" "$file"
+              assets+=("$file" "$signature")
+            done
+            prerelease=$(python3 -c 'import sys; from scripts.release import semver; print(str(semver(sys.argv[1])[3] != (1,)).lower())' "$VERSION")
+            gh release create "$tag" --draft --verify-tag --target="$BUILD_SHA" --prerelease="$prerelease" \
+              --title "SaaS Kernel $VERSION" --notes-file "docs/releases/$VERSION.md" "${assets[@]}"
+          fi
+          # A prior interrupted upload may have left a draft. Never overwrite assets or expose a partial set.
+          downloaded="$RUNNER_TEMP/release-assets"
+          gh release download "$tag" --dir "$downloaded"
+          test "$(find "$downloaded" -type f | wc -l)" -eq 9
+          cmp .github/release-key.asc "$downloaded/release-key.asc"
+          for file in "${files[@]}"; do
+            actual="$downloaded/$(basename "$file")"
+            cmp "$file" "$actual" || { echo 'Release metadata mismatch. Inspect the draft; never clobber.'; exit 1; }
+            gpg --batch --verify "$actual.asc" "$actual"
           done
-          prerelease=$(python3 -c 'import sys; from scripts.release import semver; print(str(semver(sys.argv[1])[3] != (1,)).lower())' "$VERSION")
-          gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --verify-tag --target="$BUILD_SHA" --prerelease="$prerelease" \
-            --title "SaaS Kernel $VERSION" --notes-file "docs/releases/$VERSION.md" \
-            "$stage/release.json" "$RUNNER_TEMP/release.json.asc" \
-            "$stage/kernel-adoption.properties" "$RUNNER_TEMP/kernel-adoption.properties.asc" \
-            "$stage/SHA256SUMS" "$RUNNER_TEMP/SHA256SUMS.asc" .github/release-key.asc
+          state=$(gh release view "$tag" --json isDraft --jq .isDraft)
+          case "$state" in
+            true) gh release edit "$tag" --draft=false ;;
+            false) echo 'Existing release and verified assets match.' ;;
+            *) echo 'Unknown release state. Stop and inspect GitHub.'; exit 1 ;;
+          esac
+          test "$(gh release view "$tag" --json isDraft --jq .isDraft)" = false
       - name: Remove the ephemeral private keyring
         if: always()
         run: |

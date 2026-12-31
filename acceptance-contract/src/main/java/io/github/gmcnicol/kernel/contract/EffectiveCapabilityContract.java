@@ -314,6 +314,8 @@ public abstract class EffectiveCapabilityContract {
         assertThat(exact.kernel().findIntentEvents(exact.tenant(), intent)).hasSize(1);
     }
 
+    @ContractListener.Cases({"ABSENT", "VERSION", "EXPIRED", "HISTORICAL_TIME", "FUTURE_TIME", "STALE_REVISION",
+            "BLANK_REVISION", "TENANT", "PRINCIPAL", "RESOURCE", "RESOURCE_TYPE", "DUPLICATE", "FORGED_DESCRIPTOR", "FAILURE"})
     @TestFactory
     Stream<DynamicTest> untrustedOrStaleAuthorityDenies() {
         return Arrays.stream(Corruption.values()).map(corruption -> DynamicTest.dynamicTest(corruption.name(), () -> {

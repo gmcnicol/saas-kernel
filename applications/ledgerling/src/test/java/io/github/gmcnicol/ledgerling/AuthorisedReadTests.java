@@ -4,13 +4,15 @@ import static org.assertj.core.api.Assertions.*;
 import io.github.gmcnicol.ledgerling.bindings.io.github.gmcnicol.ledgerling.*;
 import io.github.gmcnicol.kernel.application.*;
 import java.util.*;
+import com.zaxxer.hikari.HikariDataSource;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.context.annotation.Bean;
 import org.springframework.jdbc.core.JdbcTemplate;
-import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.context.bean.override.convention.TestBean;
@@ -28,6 +30,31 @@ class AuthorisedReadTests implements io.github.gmcnicol.kernel.contract.Authoris
         io.github.gmcnicol.kernel.contract.WorkflowTestDatabase.register(p::add,
                 postgres::getJdbcUrl, postgres::getUsername, postgres::getPassword);
     }
+    // Only the test fixture uses this pool. Runtime reads still use the restricted Application connection.
+    private static final HikariDataSource fixture = new HikariDataSource();
+    private static JdbcTemplate admin;
+
+    // Resolve the runtime template first so Flyway sees an empty schema on first boot.
+    @BeforeAll static void prepareReadTables(@Autowired JdbcTemplate runtime) {
+        fixture.setJdbcUrl(postgres.getJdbcUrl());
+        fixture.setUsername(postgres.getUsername());
+        fixture.setPassword(postgres.getPassword());
+        fixture.setMaximumPoolSize(2);
+        admin = new JdbcTemplate(fixture);
+        admin.execute("CREATE TABLE read_filing (tenant_id text, practice text, id text, assigned_client text, reference text, notes text)");
+        admin.execute("ALTER TABLE read_filing ENABLE ROW LEVEL SECURITY");
+        admin.execute("ALTER TABLE read_filing FORCE ROW LEVEL SECURITY");
+        admin.execute("CREATE POLICY read_tenant ON read_filing USING (tenant_id = current_setting('kernel.tenant_id', true))");
+        admin.execute("GRANT SELECT ON read_filing TO kernel_runtime");
+        admin.execute("CREATE TABLE disclosure_revision (tenant text PRIMARY KEY, revision text)");
+        admin.execute("ALTER TABLE disclosure_revision ENABLE ROW LEVEL SECURITY");
+        admin.execute("ALTER TABLE disclosure_revision FORCE ROW LEVEL SECURITY");
+        admin.execute("CREATE POLICY disclosure_tenant ON disclosure_revision USING (tenant = current_setting('kernel.tenant_id', true))");
+        admin.execute("GRANT SELECT ON disclosure_revision TO kernel_runtime");
+    }
+
+    @AfterAll static void closeFixture() { fixture.close(); }
+
     @Autowired AuthorisedReads reads;
     @Autowired io.micrometer.core.instrument.MeterRegistry meters;
     public io.micrometer.core.instrument.MeterRegistry meters() { return meters; }
@@ -45,7 +72,6 @@ class AuthorisedReadTests implements io.github.gmcnicol.kernel.contract.Authoris
     public TypedCapability<?> capabilityWithRemaining(int remaining) { return new TypedCapability<>(ManageFiling.TYPE, new ManageFiling(Optional.of(remaining))); }
     public CollectionFixture<ClientFilingRead> collectionFixture() {
         var r = request(records(), new Principal("Client", "client-one"));
-        var admin = new JdbcTemplate(new DriverManagerDataSource(postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword()));
         admin.update("INSERT INTO read_filing VALUES (?, 'practice-one', '4', 'client-one', 'CLIENT-FOUR', 'PRIVATE')", r.tenantId());
         admin.update("INSERT INTO read_filing VALUES (?, 'practice-one', '5', 'client-one', 'CLIENT-FIVE', 'PRIVATE')", r.tenantId());
         var index = new AuthorisedIndex<ClientFilingRead>() {
@@ -79,7 +105,6 @@ class AuthorisedReadTests implements io.github.gmcnicol.kernel.contract.Authoris
                 "[{\"details\":{\"reference\":\"CLIENT-FIVE\"}}]"), ClientFilingRead.READ_DETAILS_WORKING_NOTES);
     }
     public void addOtherScopeProvenance(ReadFixture<ClientFilingRead> f, int copies) {
-        var admin = new JdbcTemplate(new DriverManagerDataSource(postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword()));
         admin.update("INSERT INTO read_filing SELECT ?, 'other-practice-' || n, '1', 'client-one', 'OTHER-PRACTICE', 'PRIVATE' FROM generate_series(1, ?) n", f.request().tenantId(), copies);
     }
     public ReadFixture<ClientFilingRead> readFixture() {
@@ -98,15 +123,12 @@ class AuthorisedReadTests implements io.github.gmcnicol.kernel.contract.Authoris
                 List.of(new ExpectedField<>(ClientFilingRead.READ_DETAILS_REFERENCE, ReadValue.shown(new ClientReference("CLIENT-REF"))),
                         new ExpectedField<>(ClientFilingRead.READ_DETAILS_WORKING_NOTES, ReadValue.hidden())));
     }
+    public JdbcTemplate disclosureDatabase() {
+        return admin;
+    }
+
     public Fixture<ClientFilingRead> disclosureFixture() {
         var request = request(records(), new Principal("Client", "client-one"));
-        var admin = new JdbcTemplate(new DriverManagerDataSource(postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword()));
-        admin.execute("CREATE TABLE IF NOT EXISTS disclosure_revision (tenant text PRIMARY KEY, revision text)");
-        admin.execute("ALTER TABLE disclosure_revision ENABLE ROW LEVEL SECURITY");
-        admin.execute("ALTER TABLE disclosure_revision FORCE ROW LEVEL SECURITY");
-        admin.execute("DROP POLICY IF EXISTS disclosure_tenant ON disclosure_revision");
-        admin.execute("CREATE POLICY disclosure_tenant ON disclosure_revision USING (tenant = current_setting('kernel.tenant_id', true))");
-        admin.execute("GRANT SELECT ON disclosure_revision TO kernel_runtime");
         admin.update("INSERT INTO disclosure_revision VALUES (?, '1')", request.tenantId());
         var delegate = source(request);
         ReadSource<ClientFilingRead> source = new ReadSource<>() {
@@ -200,13 +222,6 @@ class AuthorisedReadTests implements io.github.gmcnicol.kernel.contract.Authoris
 
     String records() {
         String tenant = "practice-read-" + UUID.randomUUID();
-        var admin = new JdbcTemplate(new DriverManagerDataSource(postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword()));
-        admin.execute("CREATE TABLE IF NOT EXISTS read_filing (tenant_id text, practice text, id text, assigned_client text, reference text, notes text)");
-        admin.execute("ALTER TABLE read_filing ENABLE ROW LEVEL SECURITY");
-        admin.execute("ALTER TABLE read_filing FORCE ROW LEVEL SECURITY");
-        admin.execute("DROP POLICY IF EXISTS read_tenant ON read_filing");
-        admin.execute("CREATE POLICY read_tenant ON read_filing USING (tenant_id = current_setting('kernel.tenant_id', true))");
-        admin.execute("GRANT SELECT ON read_filing TO kernel_runtime");
         admin.update("INSERT INTO read_filing VALUES (?, 'practice-one', '1', 'client-one', 'CLIENT-REF', NULL)", tenant);
         admin.update("INSERT INTO read_filing VALUES (?, 'practice-one', '2', 'client-two', 'OTHER-REF', 'STAFF-SECRET')", tenant);
         admin.update("INSERT INTO read_filing VALUES (?, 'practice-one', '3', 'client-one', 'FOREIGN-TENANT', 'FOREIGN-SECRET')", tenant + "-foreign");
@@ -214,7 +229,6 @@ class AuthorisedReadTests implements io.github.gmcnicol.kernel.contract.Authoris
     }
     @Test void largePracticeAndClientListsUseCurrentAuthorisedRelationsAndNeverCandidateTotals() {
         String tenant = records();
-        var admin = new JdbcTemplate(new DriverManagerDataSource(postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword()));
         admin.update("INSERT INTO read_filing SELECT ?, 'practice-one', 'a-' || n, 'client-one', 'CLIENT-' || n, 'STAFF-ONLY' FROM generate_series(1, 179) n", tenant);
         admin.update("INSERT INTO read_filing SELECT ?, 'practice-one', 'b-' || n, 'client-two', 'OTHER-' || n, 'STAFF-ONLY' FROM generate_series(1, 199) n", tenant);
         for (var principal : List.of(new Principal("Staff", "employee"), new Principal("Client", "client-one"))) {
