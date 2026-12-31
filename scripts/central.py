@@ -18,7 +18,7 @@ from promote import api, github
 from qualification import verify_qualification
 from release import (ARTIFACTS, GROUP, REGISTRIES, ROOT, MAX_FILE, MAX_METADATA, MAX_SIGNATURE, ReleaseError,
                      digest, external_directory, field, filenames, git, pom, probe, read_file,
-                     registry_files, require, require_publication_authority, unique_object, verify)
+                     registry_files, require, unique_object, verify)
 
 REPOSITORY = "gmcnicol/saas-kernel"
 SIGNER = "54C48E9BA81FE545D6122FB6B84C400A7E633730"
@@ -170,7 +170,6 @@ def save(path, data):
 
 def qualified(stage):
     record = verify(ROOT, stage)
-    require_publication_authority(record["version"])
     require(os.environ["GITHUB_EVENT_NAME"] == "push" and os.environ["GITHUB_REF"] == "refs/heads/main"
             and os.environ["GITHUB_REPOSITORY"] == REPOSITORY and os.environ["VERSION"] == record["version"]
             and os.environ["GITHUB_WORKFLOW"] == "release"

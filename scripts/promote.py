@@ -10,7 +10,7 @@ import sys
 
 from qualification import verify_qualification
 from release import (CONTRACT, ROOT, ReleaseError, artifacts, checkout, external_directory, git,
-                     require, require_publication_authority, verify)
+                     require, verify)
 
 
 def github(*args):
@@ -90,7 +90,6 @@ def promote(directory):
             github('run', 'download', str(run['id']), '--repo', repository, '--name', name, '--dir', str(evidence))
             build = {'repository': repository, 'head': head, 'run': run['id'], 'attempt': run['run_attempt']}
             verify_qualification(evidence, directory, record, build, checksum)
-        require_publication_authority(record['version'])
     except BaseException:
         git(ROOT, 'switch', '--detach', source['sha'])
         raise

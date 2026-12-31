@@ -34,8 +34,8 @@ Full verification: `./mvnw --batch-mode clean verify`. From 0.4.0 the same-versi
 `io.github.gmcnicol` artifacts are `saas-kernel`, `saas-kernel-taxi-generator`
 and, for test scope only, `saas-kernel-acceptance-contract`. Signed, immutable
 releases use the [build-once pipeline](docs/releasing.md). 0.4.0 is the first
-planned Maven Central release, alongside GitHub Packages. Publication remains
-blocked pending separate approval and proof against both registries.
+planned Maven Central release, alongside GitHub Packages. A release is complete
+only after both registries and their consumer proofs have been verified.
 [MIT](LICENSE) applies to maintainer-owned material in this candidate; see
 [third-party notices](THIRD-PARTY-NOTICES.md) for exceptions and prior releases.
 See [0.4.0 opt-in conformance](docs/releases/0.4.0.md),

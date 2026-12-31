@@ -104,11 +104,6 @@ def artifacts(version):
     return ARTIFACTS if semver(version)[:3] >= (0, 4, 0) else LEGACY_ARTIFACTS
 
 
-def require_publication_authority(version):
-    # Remove only in a subsequent reviewed change recording independent #108 acceptance.
-    require(semver(version)[:3] != (0, 4, 0), "0.4.0 publication blocked pending independent #108 acceptance")
-
-
 def completed_release_version(record):
     require(isinstance(record, dict) and record.get("draft") is False and record.get("prerelease") is False,
             "Expected a published stable release")
@@ -168,7 +163,7 @@ def documentation(path):
             or Path(path).name in {"LICENSE", "NOTICE", "README"})
 
 
-def check_version(root, base, *, for_publication=False):
+def check_version(root, base):
     require(re.fullmatch(r"[0-9a-fA-F]{40}", base) is not None, "BASE_SHA must be exactly 40 hex characters")
     version = reactor_version(root)
     previous = field(pom(git(root, "show", base + ":pom.xml")), "version")
@@ -187,8 +182,6 @@ def check_version(root, base, *, for_publication=False):
             release = False
         else:
             release = True
-    if for_publication and release:
-        require_publication_authority(version)
     result = {"version": version, "previous": previous, "release": release}
     output = os.environ.get("GITHUB_OUTPUT")
     if output:
@@ -502,7 +495,8 @@ def main(argv=None):
     commands = parser.add_subparsers(dest="command", required=True)
     version = commands.add_parser("check-version")
     version.add_argument("base_sha")
-    version.add_argument("--for-publication", action="store_true")
+    version.add_argument("--for-publication", action="store_true",
+                         help="Accepted for compatibility; PR and main use the same version rules.")
     for name in ("stage", "verify", "probe", "verify-published"):
         command = commands.add_parser(name)
         command.add_argument("directory")
@@ -513,7 +507,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         if args.command == "check-version":
-            result = check_version(ROOT, args.base_sha, for_publication=args.for_publication)
+            result = check_version(ROOT, args.base_sha)
         elif args.command == "verify-published":
             result = verify_published(ROOT, args.directory, args.download_directory, args.registry)
         elif args.command == "probe":

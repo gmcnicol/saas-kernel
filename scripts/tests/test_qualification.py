@@ -19,19 +19,15 @@ class QualificationTests(PromotionFixture):
             self.assertTrue(call[:2] == ['run', 'download'] or (call[0] == 'api' and len(call) == 2))
         return result.stderr
 
-    def test_independent_acceptance_blocks_even_a_qualified_040(self):
+    def test_040_is_eligible_but_cannot_promote_without_qualification(self):
         self.candidate()
         base = self.run_git('rev-parse', 'HEAD^1^1')
         result = subprocess.run(['python3', 'scripts/release.py', 'check-version', base, '--for-publication'],
                                 cwd=self.root, env=self.environment, capture_output=True, text=True)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn('#108', result.stderr)
-        self.assertFalse(self.output.exists())
-        self.qualify()
-        self.assertIn('#108', self.refused())
-        for version in ('0.4.0', '0.4.0+build', '0.4.0-rc.1'):
-            with self.assertRaisesRegex(release.ReleaseError, '#108'):
-                release.require_publication_authority(version)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), {'version': '0.4.0', 'previous': '0.2.0', 'release': True})
+        self.output.unlink()
+        self.assertIn('qualification', self.refused())
 
     def test_unsuccessful_qualification_retains_only_safe_non_promotable_outcomes(self):
         self.candidate('0.4.1')

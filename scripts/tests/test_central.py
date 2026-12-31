@@ -191,22 +191,22 @@ class DualPublicationTests(PromotionFixture):
             path.write_text(path.read_text().replace("</project>",
                 "<licenses><license><name>MIT License</name></license></licenses></project>"))
 
-    def test_hold_precedes_network_or_signing(self):
+    def test_pull_request_cannot_contact_publishers_or_sign(self):
         self.candidate()
         self.run_git('checkout', '--detach', self.build_sha)
         with patch.object(central, "ROOT", self.root), patch.object(central, "api") as api, \
                 patch.object(central, "verify_signature") as signing, patch.object(central, "request") as request, \
-                patch.dict(os.environ, RUNNER_TEMP=str(self.base)), patch.object(central, "probe") as probe:
+                patch.dict(os.environ, RUNNER_TEMP=str(self.base), GITHUB_EVENT_NAME="pull_request"), \
+                patch.object(central, "probe") as probe:
             self.directory.rename(self.base / "kernel-release")
             for step in ("plan", "submit", "confirm", "finish"):
-                with patch.object(sys, "argv", ["central.py", step]), self.assertRaisesRegex(ReleaseError, "#108"):
+                with patch.object(sys, "argv", ["central.py", step]), self.assertRaisesRegex(ReleaseError, "matching promoted main release"):
                     central.main()
             for call in (api, signing, request, probe):
                 call.assert_not_called()
 
     def test_simulated_release_from_qualified_stage_to_two_verified_registries(self):
-        # Use a disposable *other* version for the positive path. Never disable the 0.4.0 hold.
-        self.candidate("0.4.1")
+        self.candidate()
         self.qualify()
         self.destination = self.base / "kernel-release"
         result = self.promote()

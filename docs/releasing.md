@@ -1,6 +1,6 @@
 # Kernel releases
 
-**0.4.0 is blocked.** Neither a passing build nor [ADR 0006](adr/0006-test-only-acceptance-library.md) authorises publication. Both the read-only main version check and promotion refuse 0.4.0 (including prereleases/build metadata). Removing this hold requires a subsequent reviewed change recording independent #108 acceptance of all remediation and explicit Design Authority authorisation. There is no workflow input or environment override. This does not unblock KIT #331 or change downstream CI.
+**0.4.0:** Following [#108](https://github.com/gmcnicol/saas-kernel/issues/108), Gareth McNicol [authorised publication on merge after fresh qualification](https://github.com/gmcnicol/saas-kernel/pull/109#issuecomment-8260315045). Only merge the revision whose full PR build succeeded. Publication does not change downstream CI or unblock KIT #331.
 
 ## Publication contract
 
@@ -37,9 +37,7 @@ The reconciled source, previous review evidence, and the explicit **0.2.0 protec
 
 ## Authorisation and credentials
 
-1. Record independent #108 acceptance against the candidate, including review of the publication changes, and resolve outstanding attribution decisions. Only Gareth McNicol, Design Authority, can then explicitly authorise release. Neither a technical recommendation on an earlier tree nor an engineering fixture approval suffices.
-2. **Before merging the version change**, make a separately reviewed change on the candidate that records the decision link, removes only the 0.4.0-specific refusal in `scripts/release.py:require_publication_authority` and updates its hold-specific tests and this notice for the authorised version. Keep the main eligibility check, promotion and qualification requirements. There is no dispatch, secret, flag or rerun that lifts the hold. Merging while held would consume the version change on main without publishing it.
-3. Run the **full** PR build and external matrix again on that final tree. Verify the new receipts and obtain final DA approval for that exact revision. Only its approved merge to main may trigger publication. Never reuse an earlier tree's evidence.
+The Design Authority controls release through the decision to merge the version change. PR and main use the same version rules. The main workflow promotes only the exact tested tree from a successful pre-merge build. Neither a technical recommendation on an earlier tree nor an engineering fixture approval is release authority.
 
 Only the trusted main job uses `CENTRAL_TOKEN_USERNAME` and `CENTRAL_TOKEN_PASSWORD` (publisher token for the verified `io.github.gmcnicol` namespace), `MAVEN_GPG_PRIVATE_KEY` and `MAVEN_GPG_PASSPHRASE`. GitHub provides the repository token for GitHub Packages and release metadata. Check **names only** in Actions settings. Missing credentials or a different signing fingerprint stop the job before tag reservation. Do not attach values to issues or logs. The public key is already published; no keyserver upload is needed. PR builds use read-only permissions, including read access to the published compatibility baseline. They do not import release secrets.
 
