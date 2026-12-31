@@ -9,7 +9,7 @@
 The same signed files must be verified on both registries:
 
 - Maven Central: `https://repo.maven.apache.org/maven2` (anonymous).
-- GitHub Packages: `https://maven.pkg.github.com/gmcnicol/saas-kernel` (authenticated). Historical releases, including the 0.3.3 compatibility baseline, remain there under their original terms.
+- GitHub Packages: `https://maven.pkg.github.com/gmcnicol/saas-kernel` (authenticated). Historical releases, including the 0.4.1 compatibility baseline, remain there under their original terms.
 
 There is no intervening release. See [distribution notices](../THIRD-PARTY-NOTICES.md) for the scope of MIT and separately licensed material.
 
