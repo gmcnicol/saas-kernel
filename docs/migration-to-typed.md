@@ -22,7 +22,7 @@ For an Application-owned durable shape change: keep the historical Taxi declarat
 
 | Contract | Current value / check |
 | --- | --- |
-| Runtime + generator Maven coordinates | `0.4.1` in this tree; exact same-version pair required; generated Semantic Index records both and startup compares them to the packaged runtime |
+| Runtime + generator Maven coordinates | `0.4.2` in this tree; exact same-version pair required; generated Semantic Index records both and startup compares them to the packaged runtime |
 | Semantic Pack manifest | `format-version=2` |
 | Manifest Kernel compatibility | `kernel-compatibility=0.1`, the exact assembly compatibility marker currently accepted by `ApplicationValidator.SUPPORTED_KERNEL`; **not** the Maven version, a SemVer range or a claim to run a 0.1 binary |
 | Semantic Index / Authorisation Bundle manifest | `format-version=1` for each |
@@ -66,7 +66,7 @@ part of this change. See ADR 0001 and the [generator reference](taxi-generator.m
 The [adoption command](getting-started.md) proves matching **staged packaged**
 artifacts with both independent fixture shapes and public behaviours. It does not
 publish to Central. The [release pipeline](releasing.md) compares against the
-last completed release (0.3.3 for the 0.4.1 candidate).
+last completed release (0.4.1 for the 0.4.2 candidate).
 
 For a populated 0.4.0 schema upgrade, stop new admissions. Keep the original
 Semantic Pack active across the schema migration and restart. Drain pending work

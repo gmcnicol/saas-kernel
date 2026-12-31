@@ -30,7 +30,8 @@ import org.objectweb.asm.ClassReader;
 /** SK008: Maven's mediated dependency graph, the test fork and the final archive must agree. */
 final class DependencyCheck {
     private static final String BOOT_PLUGIN = "org.springframework.boot:spring-boot-maven-plugin";
-    private static final Set<String> STARTER_METADATA = Set.of("META-INF/MANIFEST.MF", "META-INF/LICENSE.txt", "META-INF/NOTICE.txt");
+    private static final Set<String> STARTER_METADATA = Set.of("META-INF/MANIFEST.MF",
+            "META-INF/LICENSE", "META-INF/NOTICE", "META-INF/LICENSE.txt", "META-INF/NOTICE.txt");
 
     static Map<Path, String> verify(MavenProject project, MavenSession session, List<Artifact> pluginArtifacts,
                                     Artifact kernel, Properties index, Properties report) throws IOException, MojoFailureException {
@@ -161,6 +162,7 @@ final class DependencyCheck {
         var hashes = new HashSet<String>();
         var testClasses = new HashSet<String>();
         var production = new ArrayList<Path>();
+        Path byteBuddyCore = null;
         int number = 0;
         for (Artifact artifact : artifacts) {
             Path path = jarFile(artifact);
@@ -179,7 +181,7 @@ final class DependencyCheck {
                 if (role.equals("test-only")) {
                     jar.stream().map(e -> e.getName()).filter(DependencyCheck::isClass)
                             .map(DependencyCheck::classPath).forEach(testClasses::add);
-                } else if (boot && starter(jar)) role = "metadata-only";
+                } else if (boot && starter(jar, artifact)) role = "metadata-only";
             }
             if (!role.equals("test-only")) production.add(path);
             record(report, "dependency." + number++, artifact, path, hash, role);
@@ -189,6 +191,9 @@ final class DependencyCheck {
                 String coordinate = artifact.getGroupId() + ":" + artifact.getArtifactId() + ":" + artifact.getVersion();
                 if (artifact.hasClassifier()) coordinate += ":" + artifact.getClassifier();
                 runtime.put(path, coordinate);
+                // Hibernate uses Byte Buddy at runtime. Its agent and copies in other artifacts are not core.
+                if ("net.bytebuddy".equals(artifact.getGroupId()) && "byte-buddy".equals(artifact.getArtifactId())
+                        && !artifact.hasClassifier()) byteBuddyCore = path;
             }
         }
         for (Path file : production) {
@@ -200,7 +205,7 @@ final class DependencyCheck {
                     if (entry.isDirectory() && entry.getSize() == 0) continue;
                     if (!seen.add(entry.getName())) throw mismatch("duplicate entry in " + file.getFileName() + ": " + entry.getName());
                     try (var in = jar.getInputStream(entry)) {
-                        checkProduction(entry.getName(), in, testClasses);
+                        checkProduction(entry.getName(), in, testClasses, file.equals(byteBuddyCore));
                     }
                 }
             }
@@ -208,7 +213,7 @@ final class DependencyCheck {
         try (var files = Files.walk(classes)) {
             for (Path file : files.filter(Files::isRegularFile).toList()) {
                 String name = classes.relativize(file).toString().replace('\\', '/');
-                try (var in = Files.newInputStream(file)) { checkProduction(name, in, testClasses); }
+                try (var in = Files.newInputStream(file)) { checkProduction(name, in, testClasses, false); }
             }
         }
         if (runtime.remove(jarFile(kernel)) == null) throw mismatch("missing Kernel runtime dependency");
@@ -229,13 +234,19 @@ final class DependencyCheck {
         }
     }
 
-    private static boolean starter(JarFile jar) throws IOException, MojoFailureException {
+    private static boolean starter(JarFile jar, Artifact artifact) throws IOException, MojoFailureException {
         var manifest = jar.getManifest();
         if (manifest == null || !"dependencies-starter".equals(manifest.getMainAttributes().getValue("Spring-Boot-Jar-Type"))) {
             return false;
         }
-        if (jar.stream().anyMatch(e -> !e.isDirectory() && !STARTER_METADATA.contains(e.getName()))) {
-            throw mismatch("non-metadata dependency starter");
+        String maven = "META-INF/maven/" + artifact.getGroupId() + "/" + artifact.getArtifactId() + "/";
+        var entries = jar.entries();
+        while (entries.hasMoreElements()) {
+            var entry = entries.nextElement();
+            String name = entry.getName();
+            if (entry.isDirectory() || STARTER_METADATA.contains(name)
+                    || name.equals(maven + "pom.xml") || name.equals(maven + "pom.properties")) continue;
+            throw mismatch("non-metadata dependency starter " + artifact.getId());
         }
         return true;
     }
@@ -248,7 +259,7 @@ final class DependencyCheck {
         return name.endsWith(".class") && !name.endsWith("module-info.class");
     }
 
-    private static void checkProduction(String name, InputStream input, Set<String> testClasses)
+    private static void checkProduction(String name, InputStream input, Set<String> testClasses, boolean byteBuddyCore)
             throws IOException, MojoFailureException {
         var in = new BufferedInputStream(input);
         in.mark(4);
@@ -266,7 +277,9 @@ final class DependencyCheck {
         }
         if (isClass(name) && (testClasses.contains(name) || name.startsWith("io/github/gmcnicol/kernel/contract/")
                 || name.startsWith("org/junit/") || name.startsWith("org/assertj/") || name.startsWith("org/opentest4j/")
-                || name.startsWith("org/apiguardian/") || name.startsWith("net/bytebuddy/"))) {
+                || name.startsWith("org/apiguardian/")
+                || (name.startsWith("net/bytebuddy/") && !byteBuddyCore)
+                || (name.startsWith("net/bytebuddy/agent/") && !name.startsWith("net/bytebuddy/agent/builder/")))) {
             throw mismatch("test-only dependency class " + name);
         }
     }

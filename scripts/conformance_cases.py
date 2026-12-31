@@ -4,14 +4,14 @@ from pathlib import Path
 
 # These synthetic pins belong to the external test driver, never the candidate Maven module.
 PROFILES = {
-    'filing-alias/1.0': '8f5e2de12777580cbe954204dfc5307351bfa46579ea2f15b6163b83a63feeb2',
-    'workflows/1.2': '014ba20d589d97eb64967380eaeb8326b0a79396b359e77edec66c3ea8961c7e',
-    'workflows/1.0': 'f274b4bc2cd4d3ef6b02ac79ab02ca60cc196279be1732cf3314d435122b5cfa',
-    'workflows/1.1': '5bfe020ad26408ec4195b3d498b906a2ae7bf153c811c9735f251916e1c6d1dd',
-    'filing/1.0': '60bc440f6b6c8206ba63f69b4b5326500337a229fbfedbcaf06420fa6169851b',
-    'filing/1.1': '00b66cb5c73ef0fc91054e710a8ff7533f4cb0384af10fde8bb50ad864d953f7',
-    'project/1.0': '91d3aa6eb1b8dd3b277ac258162980d443b35ab99d957ffe6bb678e7cad916ca',
-    'crm/1.0': '095b284e052e43b58e2783a2973addc5443ef2fbf2f2044b95934ccf0280262a',
+    'filing-alias/1.0': '0669eb607364f477903db845fbfeeeb4e0c1343fce7071a21b958e739615952b',
+    'workflows/1.2': 'fabcb6e505c18cf6722fbce288b68d1422e34f206dc4d0877d004660c2c329f5',
+    'workflows/1.0': '6c88a41bee2c224e5f4e84ebb4b94230c26c7a5a3f2c7146c82d145317530e51',
+    'workflows/1.1': '9edc33d768e15eeea14291aeb5bc442ef646edb662e2f9750f85728efd4bb097',
+    'filing/1.0': 'f21ed31f287d8b12bf6b222d2b9d225df613c418c45a43c296a5950186eb3445',
+    'filing/1.1': '89176860dbbc037256add669b342f0f55ed76551a3cc5845e8b04a3502027388',
+    'project/1.0': 'c55f66572147e6371bff4078630194e7ab2cd00d0700d9aa7ce36469cdf153ed',
+    'crm/1.0': '267e2e333294885ccdac5b368ebb5d24b5517317bf05ad0d261a7e55cc1615df',
 }
 
 
@@ -96,12 +96,12 @@ REQUIRED_DETAILS = {
     'history-tamper': ('invalid historical rows for V1', 'restore the pinned synthetic predecessor'),
     'multi-cross-scope': ('packProjector', 'writes ledger_filing_change', 'PROJECTOR', 'isolate the canonical mutation'),
     'multi-unproved': ('mismatched JUnit evidence', 'ShippingActions.ship', 'accept-worker'),
-    'profile-before-parcel': ('profile=workflows', 'observed=a04d7f40', 'independently pinned profile'),
+    'profile-before-parcel': ('profile=workflows', 'observed=a1c747cb', 'independently pinned profile'),
     'profile-missing': ('ledgerling', 'missing-or-ambiguous', 'independently pinned profile'),
     'profile-unapproved': ('ledgerling', 'expected=' + '0' * 64, 'independently pinned profile'),
     'profile-modified': ('ledgerling', 'profile=filing', 'independently pinned profile'),
     'profile-wrong-application': ('ledgerling', 'keep-in-touch-crm', 'independently pinned profile'),
-    'profile-obsolete': ('ledgerling', 'profile=filing', 'observed=cbd78371', 'independently pinned profile'),
+    'profile-obsolete': ('ledgerling', 'profile=filing', 'observed=5a355ae6', 'independently pinned profile'),
     'wrong-transition': ('wrong projected row', 'POST /presentation/intents/', 'check handler'),
     'crm': ('CrmContactQueries', 'crm_contact', 'crm_contact_engagement_projection', 'SK003', 'contacts return'),
     'missing-goal': ('bind', 'conformance to verify'),

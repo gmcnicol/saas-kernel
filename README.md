@@ -39,7 +39,8 @@ are public, but the signed GitHub Release was not completed. Use
 and the signed GitHub Release have been verified.
 [MIT](LICENSE) applies to maintainer-owned material in this candidate; see
 [third-party notices](THIRD-PARTY-NOTICES.md) for exceptions and prior releases.
-See [0.4.0 opt-in conformance](docs/releases/0.4.0.md),
+See [0.4.2 verifier compatibility](docs/releases/0.4.2.md),
+[0.4.0 opt-in conformance](docs/releases/0.4.0.md),
 [0.3.3 build-once promotion](docs/releases/0.3.3.md),
 [0.3.2 advisory regressions and qualification reconciliation](docs/releases/0.3.2.md),
 [0.3.1 Cedar boundary and lifecycle fixes](docs/releases/0.3.1.md), and the

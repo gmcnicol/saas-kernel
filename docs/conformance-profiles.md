@@ -45,7 +45,7 @@ Use a disposable worker with trusted Java, Maven, settings, dependencies, clock,
 
 The directory contains exactly `approval.properties` and `profile.properties`, regular files, each at most 1 MiB. Use Java properties (ASCII, escaped Unicode if necessary), one field per line, no duplicate keys, no blank values. Hash original bytes including comments and line endings. No aliases, wildcard versions or classpath fallback. See [ConformanceProfile](../acceptance-contract/src/main/java/io/github/gmcnicol/kernel/contract/ConformanceProfile.java) and [ProfileInputs](../taxi-generator/src/main/java/io/github/gmcnicol/taxi/ProfileInputs.java).
 
-Both files require the same `schema=1`, `application=groupId:artifactId` (stable Maven identity without release version), `profile` (stable identifier), `version=1.<nonnegative integer>` and `rules=SK001-SK009/0.4.1`. One exact rule set per approval. The approval alone adds:
+Both files require the same `schema=1`, `application=groupId:artifactId` (stable Maven identity without release version), `profile` (stable identifier), `version=1.<nonnegative integer>` and `rules=SK001-SK009/0.4.2`. One exact rule set per approval. The approval alone adds:
 
 - `sha256`: lowercase SHA-256 of `profile.properties`; `authority` and `provenance`: non-secret reviewer and immutable review identifiers.
 - `from`, `until`: UTC instants, inclusive start, exclusive end. The independently pinned approval selects the exact version, not the highest available one.
