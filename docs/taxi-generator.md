@@ -4,6 +4,75 @@ The Maven goal runs in `generate-sources`, compiles the Kernel standard schema w
 
 The generator deliberately uses the Taxi compiler as the front-end. Taxi owns parsing, import compilation, language validation, compiler diagnostics, and the `TaxiDocument` seam. The Kernel plugin owns only the Kernel-specific layer over that document: Java bindings, semantic descriptors, implementation slots, the closed transport registry, Semantic Index, publication bundle, and Kernel subset checks. It must not introduce a parallel Taxi parser or a second schema model.
 
+## Opt-in Application conformance
+
+After configuring an Application once and provisioning its [independently pinned profile](conformance-profiles.md), use the same command locally or in CI:
+
+```sh
+mvn verify -Dkernel.conformance=true
+```
+
+Omitting the flag or setting it to `false` runs no conformance checks. No CI setting
+or production service is required. An enabled violation fails Maven directly.
+
+This goal is available in the source reactor, **not in the published 0.3.3 plugin**.
+Use the [Ledgerling POM](../applications/ledgerling/pom.xml) as an example. Keep
+the existing `generate` execution and add the following execution under the same
+plugin, with the runtime, generator and test-scoped
+`io.github.gmcnicol:saas-kernel-acceptance-contract` at the same version:
+
+```xml
+<execution>
+  <id>kernel-conformance</id>
+  <phase>verify</phase>
+  <goals><goal>conformance</goal></goals>
+</execution>
+```
+
+Pass the generated module run ID to Surefire and, if used, Failsafe in their
+respective plugin configurations. Do not set it on the command line.
+
+```xml
+<configuration>
+  <systemPropertyVariables>
+    <kernel.conformance.runId>${kernel.conformance.runId}</kernel.conformance.runId>
+  </systemPropertyVariables>
+</configuration>
+```
+
+The [test-only library](adr/0006-test-only-acceptance-library.md) joins the release set from 0.4.0. Check [release availability](releasing.md) before external adoption. Run a configured example from this
+checkout with Java 25, Docker, the [native build prerequisites](getting-started.md) and the [Ledgerling fixture environment](conformance.md#run-the-controls):
+
+```sh
+./mvnw -pl applications/ledgerling -am verify -Dkernel.conformance=true -Dinvoker.skip=true
+```
+
+The flag cannot activate a plugin that is not installed in the build. With this
+version of `generate`, requesting checks without binding `conformance` fails.
+Use `verify`, not `package`, to execute the check.
+
+### Checks and limits
+
+- **SK001–SK004/SK006:** match generated slots to compiled Spring factories and
+  callbacks. Trace known writes, eligibility decisions and protected outputs
+  through helpers, method references and lambdas. A separate Kernel call cannot
+  excuse a second mutation. The CRM example intentionally fails when enabled:
+  `CrmContactQueries.create` writes directly and `all` returns raw data.
+- **SK005/SK007:** use the test-only PostgreSQL contract for Application migrations,
+  reviewed ownership, upgrades, pending and applied values, history and erasure.
+- **SK008:** compare tested classes and resources with the final plain or Spring
+  Boot JAR. Match producer bytes to the active reactor or supplied digests.
+  For Boot executables, annotate the concrete opt-in storage suite with
+  `@SpringBootTest(classes = MyApplication.class, useMainMethod = SpringBootTest.UseMainMethod.ALWAYS)`.
+  Use the single class named by `Start-Class`, not an inferred test configuration.
+- **SK009:** reconcile required contracts, protected HTTP routes, dynamic test
+  cases and current JUnit Platform events with Surefire/Failsafe results.
+  Missing, duplicate, skipped, changed or stale required proof fails verification.
+
+See the [rule and test matrix](conformance.md) for reproducible commands,
+`target/kernel-conformance/result.properties`, supported adapters and gaps.
+A pass covers the checked paths, not all possible business behaviour.
+
 ## Java mapping
 
 | Taxi | Java |

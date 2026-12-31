@@ -37,12 +37,17 @@ public final class GenerateMojo extends AbstractMojo {
     @Parameter(defaultValue = "${plugin.version}", readonly = true, required = true)
     private String pluginVersion;
 
+    @Parameter(defaultValue = "${session}", readonly = true, required = true)
+    private org.apache.maven.execution.MavenSession session;
+
     @Parameter
     private List<TaxiImport> imports = List.of();
 
     @Override
     public void execute() throws MojoExecutionException {
         try {
+            boolean conformance = ConformanceMojo.enabled(session);
+            ConformanceMojo.prepare(project, conformance);
             var runtime = project.getDependencies().stream()
                     .filter(dependency -> dependency.getGroupId().equals("io.github.gmcnicol"))
                     .filter(dependency -> dependency.getArtifactId().equals("saas-kernel"))
@@ -50,7 +55,7 @@ public final class GenerateMojo extends AbstractMojo {
                     .orElseThrow(() -> new IllegalArgumentException("Application must depend on saas-kernel " + pluginVersion));
             if (!Objects.equals(runtime.getVersion(), pluginVersion)) {
                 throw new IllegalArgumentException(
-                        "saas-kernel and saas-kernel-taxi-generator versions must match: "
+                        (conformance ? "SK008: " : "") + "saas-kernel and saas-kernel-taxi-generator versions must match: "
                                 + runtime.getVersion() + " != " + pluginVersion);
             }
             var result = TaxiJavaGenerator.generate(
@@ -62,6 +67,10 @@ public final class GenerateMojo extends AbstractMojo {
             generatedIndex.setDirectory(outputDirectory.getAbsolutePath());
             generatedIndex.addInclude("META-INF/saas-kernel/**");
             project.addResource(generatedIndex);
+            if (conformance) {
+                ConformanceMojo.generated(project, basePackage,
+                        Files.readAllBytes(outputDirectory.toPath().resolve(ConformanceMojo.INDEX)));
+            }
         } catch (Exception exception) {
             throw new MojoExecutionException(exception.getMessage(), exception);
         }

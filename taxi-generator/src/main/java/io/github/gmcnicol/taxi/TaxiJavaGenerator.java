@@ -1283,7 +1283,7 @@ final class TaxiJavaGenerator {
                 + "\n    private " + name + "() {}\n}\n";
     }
 
-    private static String constantName(String fieldName) {
+    static String constantName(String fieldName) {
         return fieldName.replaceAll("([a-z0-9])([A-Z])", "$1_$2").toUpperCase(java.util.Locale.ROOT);
     }
 

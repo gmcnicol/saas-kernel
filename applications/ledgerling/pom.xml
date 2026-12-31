@@ -6,7 +6,7 @@
     <parent>
         <groupId>io.github.gmcnicol</groupId>
         <artifactId>saas-kernel-reactor</artifactId>
-        <version>0.3.3</version>
+        <version>0.4.0</version>
         <relativePath>../..</relativePath>
     </parent>
     <artifactId>ledgerling</artifactId>
@@ -37,6 +37,15 @@
         </resources>
         <plugins>
         <plugin>
+            <groupId>org.apache.maven.plugins</groupId>
+            <artifactId>maven-surefire-plugin</artifactId>
+            <configuration>
+                <systemPropertyVariables>
+                    <kernel.conformance.runId>${kernel.conformance.runId}</kernel.conformance.runId>
+                </systemPropertyVariables>
+            </configuration>
+        </plugin>
+        <plugin>
             <groupId>io.github.gmcnicol</groupId>
             <artifactId>saas-kernel-taxi-generator</artifactId>
             <version>${project.version}</version>
@@ -44,7 +53,10 @@
                 <sourceDirectory>${project.basedir}/src/main/resources/semantic-pack</sourceDirectory>
                 <basePackage>io.github.gmcnicol.ledgerling.bindings</basePackage>
             </configuration>
-            <executions><execution><goals><goal>generate</goal></goals></execution></executions>
+            <executions>
+                <execution><goals><goal>generate</goal></goals></execution>
+                <execution><id>kernel-conformance</id><phase>verify</phase><goals><goal>conformance</goal></goals></execution>
+            </executions>
         </plugin>
         <plugin><groupId>org.springframework.boot</groupId><artifactId>spring-boot-maven-plugin</artifactId><configuration><image><name>ghcr.io/gmcnicol/ledgerling:${project.version}</name></image></configuration></plugin>
         <plugin>

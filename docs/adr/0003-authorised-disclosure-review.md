@@ -16,8 +16,9 @@ no-N+1 implementation gate. `66-adoption-publication-boundary = staged-artifact-
 sets the adoption proof boundary, not public-release authority.
 
 Extend the existing Java/Taxi/PostgreSQL/Cedar contracts only. ADRs 0001/0002 retain
-Application-owned meaning/data/SQL/policy and exactly two same-version release
-artifacts. No new language, native bridge, service, dependency, framework, generic
+Application-owned meaning/data/SQL/policy. The original two-artifact limit below
+is amended only by [ADR 0006](0006-test-only-acceptance-library.md) for the
+same-version, test-only library from 0.4.0. No new language, native bridge, service, dependency, framework, generic
 ORM, billing/user-management system or payload archive.
 
 ## Ownership and authority boundary

@@ -8,7 +8,9 @@ import re
 import subprocess
 import sys
 
-from release import ROOT, ReleaseError, checkout, external_directory, git, require, verify
+from qualification import verify_qualification
+from release import (CONTRACT, ROOT, ReleaseError, artifacts, checkout, external_directory, git,
+                     require, verify)
 
 
 def github(*args):
@@ -53,9 +55,9 @@ def promote(directory):
     run = max(eligible, key=lambda item: item['id'])
     require(type(run['id']) is int and run['id'] > 0 and type(run['run_attempt']) is int
             and run['run_attempt'] > 0, 'Invalid build run identity')
-    artifacts = api(prefix + '/actions/runs/' + str(run['id']) + '/artifacts?per_page=100')['artifacts']
+    bundles = api(prefix + '/actions/runs/' + str(run['id']) + '/artifacts?per_page=100')['artifacts']
     pattern = r'kernel-release-([0-9a-f]{40})-' + str(run['run_attempt'])
-    candidates = [artifact for artifact in artifacts if re.fullmatch(pattern, artifact['name'])]
+    candidates = [artifact for artifact in bundles if re.fullmatch(pattern, artifact['name'])]
     require(len(candidates) == 1 and candidates[0]['expired'] is False,
             'Require one unexpired immutable artifact from the successful build attempt')
     artifact = candidates[0]
@@ -76,12 +78,27 @@ def promote(directory):
     git(ROOT, 'switch', '--detach', build_sha)
     try:
         record = verify(ROOT, directory)
+        if CONTRACT in artifacts(record['version']):
+            prefix = f"kernel-qualification-{build_sha}-{run['run_attempt']}-"
+            proofs = [item for item in bundles if item['name'].startswith(prefix)]
+            require(len(proofs) == 1 and proofs[0]['expired'] is False,
+                    'Require one unexpired qualification from the successful attempt')
+            name = proofs[0]['name']
+            checksum = name[len(prefix):]
+            require(re.fullmatch('[0-9a-f]{64}', checksum), 'Invalid qualification identity')
+            evidence = external_directory(ROOT, directory.with_name(directory.name + '-qualification'), new=True)
+            github('run', 'download', str(run['id']), '--repo', repository, '--name', name, '--dir', str(evidence))
+            build = {'repository': repository, 'head': head, 'run': run['id'], 'attempt': run['run_attempt']}
+            verify_qualification(evidence, directory, record, build, checksum)
     except BaseException:
         git(ROOT, 'switch', '--detach', source['sha'])
         raise
     if os.environ.get('GITHUB_OUTPUT'):
         with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
             output.write('build_sha=' + build_sha + '\n')
+            if CONTRACT in artifacts(record['version']):
+                output.write('qualification=' + checksum + '\n')
+            output.write('artifacts=' + ' '.join(artifacts(record['version'])) + '\n')
     return {'main_sha': source['sha'], 'build_sha': build_sha, 'tree': source['tree'],
             'build_run_id': run['id'], 'artifact': artifact['name'], 'version': record['version']}
 
@@ -91,8 +108,10 @@ def main():
         raise SystemExit('Usage: promote.py NEW_EXTERNAL_RELEASE_DIRECTORY')
     try:
         print(json.dumps(promote(sys.argv[1]), sort_keys=True))
-    except (ReleaseError, ValueError, KeyError, TypeError, OSError) as error:
+    except ReleaseError as error:
         raise SystemExit('Promotion refused: ' + str(error)) from None
+    except (ValueError, KeyError, TypeError, OSError):
+        raise SystemExit('Promotion refused: missing or invalid input') from None
 
 
 if __name__ == '__main__':

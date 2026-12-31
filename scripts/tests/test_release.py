@@ -3,6 +3,7 @@
 import base64
 from contextlib import redirect_stderr, redirect_stdout
 from io import BytesIO, StringIO
+import hashlib
 import importlib.util
 import http.client
 import json
@@ -28,6 +29,36 @@ def make_pom(artifact, version=None, parent_version=None, modules=()):
     module_xml = "<modules>" + "".join(f"<module>{module}</module>" for module in modules) + "</modules>"
     return (f'<project xmlns="{release.NS["m"]}"><modelVersion>4.0.0</modelVersion>{parent}'
             f"<groupId>{release.GROUP}</groupId><artifactId>{artifact}</artifactId>{own_version}{module_xml}</project>").encode()
+
+
+def consumer_pom(artifact, version):
+    extra = ''
+    if artifact == release.GENERATOR:
+        extra = '<packaging>maven-plugin</packaging>'
+    if artifact == release.CONTRACT:
+        extra = '<dependencies>' + ''.join(
+            f'<dependency><groupId>{group}</groupId><artifactId>{name}</artifactId><version>{v}</version></dependency>'
+            for group, name, v in ((release.GROUP, release.RUNTIME, version), ('org.junit.jupiter', 'junit-jupiter-api', '6'),
+                                   ('org.junit.platform', 'junit-platform-launcher', '6'), ('org.assertj', 'assertj-core', '3'))
+        ) + '</dependencies>'
+    return make_pom(artifact, version).replace(b'</project>', extra.encode() + b'</project>')
+
+
+def main_entries(artifact, version):
+    gav = f'groupId={release.GROUP}\nartifactId={artifact}\nversion={version}\n'
+    entries = {f'META-INF/maven/{release.GROUP}/{artifact}/pom.properties': gav.encode()}
+    java25 = b'\xca\xfe\xba\xbe\x00\x00\x00\x45'
+    if artifact == release.GENERATOR:
+        entries['Mojo.class'] = java25[:-1] + b'\x41'
+        entries['META-INF/maven/plugin.xml'] = (b'<plugin><mojos><mojo><goal>generate</goal></mojo>'
+                                                b'<mojo><goal>conformance</goal></mojo></mojos></plugin>')
+    elif artifact == release.CONTRACT:
+        entries['io/github/gmcnicol/kernel/contract/ContractListener.class'] = java25
+        entries['META-INF/services/org.junit.platform.launcher.TestExecutionListener'] = (
+            b'io.github.gmcnicol.kernel.contract.ContractListener\n')
+    else:
+        entries['Runtime.class'] = java25
+    return entries
 
 
 class RepositoryTest(unittest.TestCase):
@@ -88,12 +119,15 @@ class RepositoryTest(unittest.TestCase):
     def build_files(self, changes=None):
         entries = self.native_entries()
         entries.update(changes or {})
-        for artifact, module in release.ARTIFACTS.items():
-            self.write(module + "/.flattened-pom.xml", make_pom(artifact, self.version))
+        for artifact, module in release.artifacts(self.version).items():
+            self.write(module + "/.flattened-pom.xml", consumer_pom(artifact, self.version))
             for suffix in release.SUFFIXES[:-1]:
                 buffer = BytesIO()
                 with zipfile.ZipFile(buffer, "w") as jar:
                     jar.writestr("example.txt", b"already built")
+                    if suffix == '.jar':
+                        for name, data in main_entries(artifact, self.version).items():
+                            jar.writestr(name, data)
                     if artifact == "saas-kernel" and suffix == ".jar":
                         for name, data in entries.items():
                             jar.writestr(release.NATIVE + name, data)
@@ -437,11 +471,87 @@ class StagingTests(RepositoryTest):
 
     def test_verify_uses_staged_bytes_not_build_outputs(self):
         self.stage()
-        for module in release.ARTIFACTS.values():
+        for module in release.artifacts(self.version).values():
             for path in (self.root / module / "target").iterdir():
                 path.unlink()
             (self.root / module / ".flattened-pom.xml").unlink()
         release.verify(self.root, self.directory)
+
+
+class ContractReleaseTests(RepositoryTest):
+    def setUp(self):
+        super().setUp()
+        self.versions('0.4.0')
+        self.commit()
+
+    def test_format_is_selected_by_reactor_version_not_available_files(self):
+        for version in ('0.2.0', '0.3.3', '0.3.4'):
+            self.assertEqual(len(release.filenames(version)), 8)
+        for version in ('0.4.0-rc.1', '0.4.0', '0.10.0', '1.0.0'):
+            self.assertEqual(len(release.filenames(version)), 12)
+        self.write('pom.xml', make_pom('saas-kernel-reactor', self.version, modules=['kernel', 'taxi-generator']))
+        with self.assertRaisesRegex(release.ReleaseError, 'missing from reactor'):
+            release.reactor_version(self.root)
+
+    def test_exact_third_files_and_digests_are_required(self):
+        record = self.stage()
+        names = {f'{a}-0.4.0{s}' for a in ('saas-kernel', 'saas-kernel-taxi-generator', 'saas-kernel-acceptance-contract')
+                 for s in ('.pom', '.jar', '-sources.jar', '-javadoc.jar')}
+        self.assertEqual(set(record['files']), names)
+        self.assertEqual({p.name for p in self.directory.iterdir()}, names | {'SHA256SUMS', 'release.json', 'kernel-adoption.properties'})
+        values = release.properties((self.directory / 'kernel-adoption.properties').read_bytes())
+        self.assertEqual(values['acceptance-contract.sha256'], record['files']['saas-kernel-acceptance-contract-0.4.0.jar'])
+        sums = (self.directory / 'SHA256SUMS').read_text().splitlines()
+        for name in names:
+            self.assertIn(f'{record["files"][name]}  {name}', sums)
+        for suffix in release.SUFFIXES:
+            name = f'saas-kernel-acceptance-contract-0.4.0{suffix}'
+            path = self.directory / name
+            data = path.read_bytes()
+            path.unlink()
+            with self.assertRaisesRegex(release.ReleaseError, 'missing payload'):
+                release.verify(self.root, self.directory)
+            path.write_bytes(data + b' ')
+            with self.assertRaises(release.ReleaseError):
+                release.verify(self.root, self.directory)
+            path.write_bytes(data)
+        self.assertEqual(release.verify(self.root, self.directory), record)
+
+    def test_contract_pom_is_standalone_and_production_poms_exclude_tests(self):
+        contract = consumer_pom(release.CONTRACT, self.version)
+        for invalid in (make_pom(release.CONTRACT, self.version, self.version),
+                        contract.replace(b'0.4.0', b'0.3.3'), contract.replace(b'6</version>', b'${v}</version>'),
+                        contract.replace(b'saas-kernel</artifactId><version>0.4.0', b'saas-kernel</artifactId><version>0.3.3'),
+                        contract.replace(b'<dependencies>', b'<dependencyManagement><dependencies>').replace(
+                            b'</dependencies>', b'</dependencies></dependencyManagement>'),
+                        contract.replace(b'junit-platform-launcher', b'wrong')):
+            with self.assertRaises(release.ReleaseError):
+                release.flat_pom(invalid, release.CONTRACT, self.version)
+        for artifact in (release.RUNTIME, release.GENERATOR):
+            for group, name in ((release.GROUP, release.CONTRACT), ('org.junit.jupiter', 'junit-jupiter-api'),
+                                ('junit', 'junit'), ('org.assertj', 'assertj-core')):
+                dep = (f'<dependencies><dependency><groupId>{group}</groupId><artifactId>{name}</artifactId>'
+                       '<version>0.4.0</version></dependency></dependencies>').encode()
+                invalid = consumer_pom(artifact, self.version).replace(b'</project>', dep + b'</project>')
+                with self.assertRaises(release.ReleaseError):
+                    release.flat_pom(invalid, artifact, self.version)
+
+    def test_wrong_java_gav_goals_listener_and_embedded_test_classes_fail_closed(self):
+        for artifact, name, data in (
+                (release.GENERATOR, 'Mojo.class', b'\xca\xfe\xba\xbe\x00\x00\x00\x45'),
+                (release.GENERATOR, 'META-INF/maven/plugin.xml', b'<plugin/>'),
+                (release.CONTRACT, 'Other.class', b'\xca\xfe\xba\xbe\x00\x00\x00\x41'),
+                (release.CONTRACT, 'META-INF/services/org.junit.platform.launcher.TestExecutionListener', b''),
+                (release.CONTRACT, f'META-INF/maven/{release.GROUP}/{release.CONTRACT}/pom.properties', b'version=0.3.3'),
+                (release.RUNTIME, 'org/junit/Test.class', b'\xca\xfe\xba\xbe\x00\x00\x00\x45')):
+            entries = main_entries(artifact, self.version)
+            entries[name] = data
+            buffer = BytesIO()
+            with zipfile.ZipFile(buffer, 'w') as jar:
+                for entry, content in entries.items():
+                    jar.writestr(entry, content)
+            with self.subTest(artifact=artifact, name=name), self.assertRaises(release.ReleaseError):
+                release.check_jar(buffer.getvalue(), artifact, self.version)
 
 
 class Response(BytesIO):
@@ -477,27 +587,44 @@ class FakeHTTP:
 class RegistryTests(RepositoryTest):
     def setUp(self):
         super().setUp()
+        self.versions('0.4.0')
+        self.commit()
         self.stage()
         self.credentials = patch.dict(os.environ, {"GITHUB_ACTOR": "test-actor", "GITHUB_TOKEN": "very-secret-token"})
         self.credentials.start()
         self.addCleanup(self.credentials.stop)
 
-    def remote_payload(self):
+    def remote_payload(self, registry="github"):
+        base = ("https://repo.maven.apache.org/maven2" if registry == "central" else
+                "https://maven.pkg.github.com/gmcnicol/saas-kernel")
         result = {}
         for name, artifact in release.filenames(self.version).items():
-            url = (f"https://maven.pkg.github.com/gmcnicol/saas-kernel/io/github/gmcnicol/"
-                   f"{artifact}/{self.version}/{name}")
+            url = f"{base}/io/github/gmcnicol/{artifact}/{self.version}/{name}"
             result[url] = (self.directory / name).read_bytes()
             result[url + ".asc"] = b"detached signature verified by workflow GPG"
+            if self.version == "0.4.0":
+                result[url + ".sha1"] = hashlib.sha1(result[url], usedforsecurity=False).hexdigest().encode() + b"\n"
+                result[url + ".md5"] = hashlib.md5(result[url], usedforsecurity=False).hexdigest().encode()
         return result
 
-    def test_empty_and_complete_require_all_sixteen_exact_gets(self):
+    def test_previous_release_still_probes_only_sixteen_files(self):
+        self.versions('0.3.3')
+        self.commit()
+        self.directory = self.base / 'legacy'
+        self.stage()
+        http = FakeHTTP(self.remote_payload())
+        with patch.object(release, 'registry_opener', return_value=http):
+            self.assertEqual(release.probe(self.root, self.directory), {'state': 'complete'})
+        self.assertEqual(len(http.requests), 16)
+        self.assertFalse(any(release.CONTRACT in request.full_url for request in http.requests))
+
+    def test_empty_and_complete_probe_all_github_files_and_checksums(self):
         for payload, state in (({}, "empty"), (self.remote_payload(), "complete")):
             with self.subTest(state=state):
                 http = FakeHTTP(payload)
                 with patch.object(release, "registry_opener", return_value=http):
                     self.assertEqual(release.probe(self.root, self.directory), {"state": state})
-                self.assertEqual(len(http.requests), 16)
+                self.assertEqual(len(http.requests), 48)
                 self.assertEqual({request.full_url for request in http.requests}, set(self.remote_payload()))
                 self.assertTrue(all(request.get_method() == "GET" for request in http.requests))
                 self.assertEqual(http.timeout, 30)
@@ -506,10 +633,52 @@ class RegistryTests(RepositoryTest):
                     self.assertNotIn("Authorization", request.headers)
                     self.assertEqual(request.unredirected_hdrs["Authorization"], auth)
 
+    def test_github_requires_sha1_even_when_md5_is_unavailable(self):
+        payload = self.remote_payload()
+        with patch.object(release, "registry_opener", return_value=FakeHTTP(payload)):
+            del payload[next(url for url in payload if url.endswith(".md5"))]
+            with self.assertRaisesRegex(release.ReleaseError, "partial"):
+                release.probe(self.root, self.directory)
+            for url in list(payload):
+                if url.endswith(".md5"):
+                    del payload[url]
+            self.assertEqual(release.probe(self.root, self.directory), {"state": "complete"})
+            del payload[next(url for url in payload if url.endswith(".sha1"))]
+            with self.assertRaisesRegex(release.ReleaseError, "partial"):
+                release.probe(self.root, self.directory)
+
+    def test_required_sidecar_absence_is_pollable_but_not_complete(self):
+        downloads = self.base / "downloads"
+        for registry, suffix in (("central", ".md5"), ("central", ".sha1"), ("github", ".sha1")):
+            payload = self.remote_payload(registry)
+            url = next(url for url in payload if release.CONTRACT in url and url.endswith(".pom" + suffix))
+            del payload[url]
+            with self.subTest(url=url), patch.object(release, "registry_opener", return_value=FakeHTTP(payload)):
+                files = dict(release.registry_files(self.root, self.directory, registry))
+                self.assertIsNone(files[url.rsplit("/", 1)[1]])
+                with self.assertRaisesRegex(release.ReleaseError, "partial"):
+                    release.probe(self.root, self.directory, registry)
+                with self.assertRaisesRegex(release.ReleaseError, "incomplete"):
+                    release.verify_published(self.root, self.directory, downloads, registry)
+                self.assertFalse(downloads.exists())
+
+    def test_wrong_checksum_fails_even_with_matching_originals(self):
+        downloads = self.base / "downloads"
+        for registry in ("github", "central"):
+            for suffix in (".sha1", ".md5"):
+                payload = self.remote_payload(registry)
+                url = next(url for url in payload if url.endswith("-sources.jar" + suffix))
+                payload[url] = next(data for key, data in payload.items() if key.endswith(".pom" + suffix))
+                with self.subTest(url=url), patch.object(release, "registry_opener", return_value=FakeHTTP(payload)):
+                    with self.assertRaisesRegex(release.ReleaseError, "checksum"):
+                        release.verify_published(self.root, self.directory, downloads, registry)
+                    self.assertFalse(downloads.exists())
+
     def test_partial_original_signature_only_and_collision_fail(self):
         complete = self.remote_payload()
-        url = next(iter(complete))
-        cases = [{url: complete[url]}, {url + ".asc": b"signature"},
+        url = next(url for url in complete if release.CONTRACT in url)
+        cases = [{url: complete[url]}, {url + ".asc": b"signature"}, {url + ".sha1": complete[url + ".sha1"]},
+                 {k: v for k, v in complete.items() if release.CONTRACT not in k},
                  {**complete, url: 404}, {**complete, url + ".asc": 404},
                  {**complete, url: b"collision"}, {**complete, url + ".asc": b""}]
         for payload in cases:
@@ -546,18 +715,34 @@ class RegistryTests(RepositoryTest):
         opener.assert_not_called()
 
     def test_fresh_download_has_exact_originals_and_signatures_only(self):
-        payload = self.remote_payload()
-        http = FakeHTTP(payload)
-        downloads = self.base / "downloads"
-        with patch.object(release, "registry_opener", return_value=http):
-            self.assertEqual(release.verify_published(self.root, self.directory, downloads), {"state": "complete"})
-        self.assertEqual(len(list(downloads.iterdir())), 16)
-        for url, data in payload.items():
-            self.assertEqual((downloads / url.rsplit("/", 1)[1]).read_bytes(), data)
-        with patch.object(release, "registry_opener") as opener:
-            with self.assertRaises(release.ReleaseError):
-                release.verify_published(self.root, self.directory, downloads)
-            opener.assert_not_called()
+        for registry in ("github", "central"):
+            payload = self.remote_payload(registry)
+            http = FakeHTTP(payload)
+            downloads = self.base / registry
+            with self.subTest(registry=registry), patch.object(release, "registry_opener", return_value=http):
+                self.assertEqual(release.verify_published(self.root, self.directory, downloads, registry),
+                                 {"state": "complete"})
+                self.assertEqual({request.full_url for request in http.requests}, set(payload))
+                if registry == "central":
+                    self.assertTrue(all(request.get_header("Authorization") is None for request in http.requests))
+                expected = {url.rsplit("/", 1)[1]: data for url, data in payload.items()
+                            if not url.endswith((".sha1", ".md5"))}
+                self.assertEqual(len(expected), 24)
+                self.assertEqual({p.name: p.read_bytes() for p in downloads.iterdir()}, expected)
+            with patch.object(release, "registry_opener") as opener:
+                with self.assertRaises(release.ReleaseError):
+                    release.verify_published(self.root, self.directory, downloads, registry)
+                opener.assert_not_called()
+
+    def test_central_cli_needs_no_credentials(self):
+        http = FakeHTTP(self.remote_payload("central"))
+        with patch.dict(os.environ, {}, clear=True), patch.object(release, "ROOT", self.root), \
+                patch.object(release, "registry_opener", return_value=http):
+            for args in (["probe", str(self.directory)],
+                         ["verify-published", str(self.directory), str(self.base / "downloads")]):
+                with self.subTest(args=args), redirect_stdout(StringIO()) as stdout:
+                    self.assertEqual(release.main([*args, "--registry", "central"]), 0)
+                    self.assertEqual(json.loads(stdout.getvalue()), {"state": "complete"})
 
     def test_download_cannot_mutate_the_staged_payload(self):
         with patch.object(release, "registry_opener") as opener:
@@ -600,7 +785,8 @@ class RegistryTests(RepositoryTest):
                 redirected = handler.redirect_request(original, None, 302, "Found", {}, url)
                 self.assertEqual(redirected.full_url, url)
                 self.assertIsNone(redirected.get_header("Authorization"))
-        for url in ("http://example.invalid/file", "file:///tmp/local", "https://user:pass@example.invalid/file"):
+        for url in ("http://example.invalid/file", "file:///tmp/local", "https://user:pass@example.invalid/file",
+                    "https://@example.invalid/file"):
             with self.subTest(url=url), self.assertRaises(release.ReleaseError):
                 handler.redirect_request(original, None, 302, "Found", {}, url)
         self.assertTrue(any(isinstance(handler, release.HTTPSRedirect) for handler in release.registry_opener().handlers))

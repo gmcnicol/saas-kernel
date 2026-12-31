@@ -1,0 +1,19 @@
+
+@Subject type ParcelId inherits String
+@Contract(version = 1) @ProjectedState(subject = "io.github.gmcnicol.ledgerling.ParcelId")
+model ParcelProjection {
+    parcelId: ParcelId
+    packed: Boolean
+    sent: Boolean
+}
+@Contract(version = 1) model ShipParcel {
+    trackingCode: String
+    express: Boolean
+}
+@Contract(version = 1) @Event closed model ParcelPacked { parcelId: ParcelId }
+@Contract(version = 1) @Event closed model ParcelSent { parcelId: ParcelId }
+closed model ShippingEvent = ParcelPacked | ParcelSent
+@ActionService(projection = "io.github.gmcnicol.ledgerling.ParcelProjection")
+service ShippingActions {
+    operation ship(input: ShipParcel): ShippingEvent[]
+}
