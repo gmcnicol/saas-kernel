@@ -30,7 +30,8 @@ import org.objectweb.asm.ClassReader;
 /** SK008: Maven's mediated dependency graph, the test fork and the final archive must agree. */
 final class DependencyCheck {
     private static final String BOOT_PLUGIN = "org.springframework.boot:spring-boot-maven-plugin";
-    private static final Set<String> STARTER_METADATA = Set.of("META-INF/MANIFEST.MF", "META-INF/LICENSE.txt", "META-INF/NOTICE.txt");
+    private static final Set<String> STARTER_METADATA = Set.of("META-INF/MANIFEST.MF",
+            "META-INF/LICENSE", "META-INF/NOTICE", "META-INF/LICENSE.txt", "META-INF/NOTICE.txt");
 
     static Map<Path, String> verify(MavenProject project, MavenSession session, List<Artifact> pluginArtifacts,
                                     Artifact kernel, Properties index, Properties report) throws IOException, MojoFailureException {
@@ -179,7 +180,7 @@ final class DependencyCheck {
                 if (role.equals("test-only")) {
                     jar.stream().map(e -> e.getName()).filter(DependencyCheck::isClass)
                             .map(DependencyCheck::classPath).forEach(testClasses::add);
-                } else if (boot && starter(jar)) role = "metadata-only";
+                } else if (boot && starter(jar, artifact)) role = "metadata-only";
             }
             if (!role.equals("test-only")) production.add(path);
             record(report, "dependency." + number++, artifact, path, hash, role);
@@ -229,13 +230,19 @@ final class DependencyCheck {
         }
     }
 
-    private static boolean starter(JarFile jar) throws IOException, MojoFailureException {
+    private static boolean starter(JarFile jar, Artifact artifact) throws IOException, MojoFailureException {
         var manifest = jar.getManifest();
         if (manifest == null || !"dependencies-starter".equals(manifest.getMainAttributes().getValue("Spring-Boot-Jar-Type"))) {
             return false;
         }
-        if (jar.stream().anyMatch(e -> !e.isDirectory() && !STARTER_METADATA.contains(e.getName()))) {
-            throw mismatch("non-metadata dependency starter");
+        String maven = "META-INF/maven/" + artifact.getGroupId() + "/" + artifact.getArtifactId() + "/";
+        var entries = jar.entries();
+        while (entries.hasMoreElements()) {
+            var entry = entries.nextElement();
+            String name = entry.getName();
+            if (entry.isDirectory() || STARTER_METADATA.contains(name)
+                    || name.equals(maven + "pom.xml") || name.equals(maven + "pom.properties")) continue;
+            throw mismatch("non-metadata dependency starter " + artifact.getId());
         }
         return true;
     }

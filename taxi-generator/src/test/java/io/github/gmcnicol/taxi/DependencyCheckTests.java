@@ -76,9 +76,21 @@ class DependencyCheckTests {
         assertThrows(MojoFailureException.class, () -> collect(false));
     }
 
+    @Test void bootStarterAllowsLegalNoticesAndOnlyItsOwnMavenMetadata() throws Exception {
+        for (String entry : List.of("META-INF/LICENSE", "META-INF/NOTICE", "META-INF/LICENSE.txt", "META-INF/NOTICE.txt",
+                "META-INF/maven/org.example/starter/pom.xml", "META-INF/maven/org.example/starter/pom.properties")) {
+            dependency("starter", "compile", entry);
+            collect(true);
+            assertEquals("metadata-only", report.getProperty("dependency.4.role"), entry);
+        }
+    }
+
     @Test void cannotHideCodeByDeclaringAStarter() throws Exception {
-        dependency("starter", "compile", "hidden.class");
-        assertThrows(MojoFailureException.class, () -> collect(true));
+        for (String entry : List.of("hidden.class", "META-INF/spring.factories", "META-INF/maven/other/starter/pom.xml",
+                "META-INF/maven/org.example/other/pom.properties", "META-INF/maven/org.example/starter/extra.xml")) {
+            dependency("starter", "compile", entry);
+            assertThrows(MojoFailureException.class, () -> collect(true), entry);
+        }
     }
 
     @Test void mavenCompileRuntimeAndTestPathsMustAgreeWithResolvedScopes() throws Exception {
