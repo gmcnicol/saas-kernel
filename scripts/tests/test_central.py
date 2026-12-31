@@ -71,6 +71,38 @@ class PublisherTests(unittest.TestCase):
         with patch.object(central, "request", return_value=status("PENDING")), self.assertRaises(ReleaseError):
             central.wait_published(ID, VERSION, wait_seconds=0)
 
+    def test_published_status_with_optional_package_metadata(self):
+        published = {"deploymentId": ID, "deploymentState": "PUBLISHED"}
+        for metadata in ({}, {"purls": None}, {"purls": []}):
+            with self.subTest(metadata=metadata), patch.object(central, "request", return_value=
+                    json.dumps({**published, **metadata}).encode()):
+                self.assertIsNone(central.wait_published(ID, VERSION))
+        files = [p + suffix for p in PURLS for suffix in ("?type=jar", "?type=pom", "?classifier=sources&type=jar")]
+        with patch.object(central, "request", return_value=status("PUBLISHED", files)):
+            self.assertEqual(central.wait_published(ID, VERSION), sorted(PURLS))
+        for urls in (PURLS + ["pkg:maven/other/project@1?type=jar"], [*PURLS[:2], PURLS[2] + "1?type=pom"],
+                     [None], "invalid", [*PURLS, PURLS[0] + "?classifier=unknown"]):
+            with self.subTest(urls=urls), patch.object(central, "request", return_value=status("PUBLISHED", urls)), \
+                    self.assertRaises(ReleaseError):
+                central.wait_published(ID, VERSION)
+
+    def test_missing_portal_list_never_substitutes_for_verified_public_coordinates(self):
+        identity = {"version": VERSION}
+        with tempfile.TemporaryDirectory() as tmp, patch.object(central, "wait_published", return_value=None):
+            work = Path(tmp)
+            central.save(work / "deployment.json", {"candidate": identity, "deployment": ID})
+            for urls in ([], PURLS[:2], PURLS + [PURLS[0]], [*PURLS[:2], PURLS[2] + "1"]):
+                with self.subTest(urls=urls), patch.object(central, "wait_public", return_value=sorted(urls)), \
+                        self.assertRaisesRegex(ReleaseError, "public POM coordinates"):
+                    central.confirm(work, work, identity)
+                self.assertFalse((work / "confirmed.json").exists())
+
+    def test_long_publication_can_finish_after_the_old_timeout(self):
+        with patch.object(central, "request", side_effect=[status("PUBLISHING"), status("PUBLISHED", PURLS)]), \
+                patch.object(central.time, "monotonic", side_effect=[0, 901]), patch.object(central.time, "sleep"):
+            self.assertEqual(central.wait_published(ID, VERSION), sorted(PURLS))
+        self.assertEqual(central.WAIT_SECONDS, 45 * 60)
+
     def test_public_registry_propagation_waits_only_for_missing_files(self):
         with patch.object(central, "registry_files", side_effect=[
                 iter([("a", None), ("b", b"present")]),
@@ -206,7 +238,7 @@ class DualPublicationTests(PromotionFixture):
                 call.assert_not_called()
 
     def test_simulated_release_from_qualified_stage_to_two_verified_registries(self):
-        self.candidate()
+        self.candidate('0.4.1')
         self.qualify()
         self.destination = self.base / "kernel-release"
         result = self.promote()
@@ -284,7 +316,7 @@ class DualPublicationTests(PromotionFixture):
         def portal(endpoint, query, expected, extra=(), max_time=None):
             if endpoint == "/status":
                 self.assertEqual(query, {"id": ID})
-                return status("PUBLISHED", [p.replace(VERSION, self.version) for p in PURLS])
+                return json.dumps({"deploymentId": ID, "deploymentState": "PUBLISHED"}).encode()
             self.assertEqual((endpoint, expected, query["publishingType"]), ("/upload", 201, "AUTOMATIC"))
             with zipfile.ZipFile(extra[1].split("@")[1].split(";")[0]) as archive:
                 self.assertEqual(len(archive.namelist()), 72)
@@ -332,6 +364,7 @@ class DualPublicationTests(PromotionFixture):
         central.finish(self.base, record, identity)
         receipt = central.load(self.base / "publication.json")
         self.assertEqual(receipt["deployment"], ID)
+        self.assertEqual(receipt["coordinates"], sorted(p.replace(VERSION, self.version) for p in PURLS))
         self.assertEqual(receipt["files"], record["files"])
         self.assertEqual(receipt["native"], record["native"])
         self.assertEqual(set(receipt["consumers"]), {"github", "central"})

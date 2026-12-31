@@ -4,7 +4,9 @@
 
 ## Publication contract
 
-0.4.0 is the intended **first Maven Central release**. It is not available just because a candidate passed CI. The same signed files must be verified on both registries:
+**0.4.1** supersedes the incomplete [0.4.0 release run](https://github.com/gmcnicol/saas-kernel/actions/runs/53009118994). Both registries serve 0.4.0, but Portal confirmation stopped the workflow before the signed GitHub Release. Leave those immutable packages and their tag in place. Use 0.4.1 only after verification and publication of the signed receipts.
+
+The same signed files must be verified on both registries:
 
 - Maven Central: `https://repo.maven.apache.org/maven2` (anonymous).
 - GitHub Packages: `https://maven.pkg.github.com/gmcnicol/saas-kernel` (authenticated). Historical releases, including the 0.3.3 compatibility baseline, remain there under their original terms.
@@ -19,7 +21,7 @@ io.github.gmcnicol:saas-kernel-taxi-generator:<version>
 io.github.gmcnicol:saas-kernel-acceptance-contract:<version>
 ```
 
-The Java 25 acceptance contracts and JUnit Platform listener are **test scope only** for opted-in Applications. The Java 21 Taxi plugin provides both goals. Ordinary consumers still use just the runtime and generator. Earlier releases retain their two-coordinate, eight-file receipts and original adoption properties; a 0.4.0 candidate missing the third coordinate is incomplete, not a legacy release.
+The Java 25 acceptance contracts and JUnit Platform listener are **test scope only** for opted-in Applications. The Java 21 Taxi plugin provides both goals. Ordinary consumers still use just the runtime and generator. Earlier releases retain their two-coordinate, eight-file receipts and original adoption properties; a candidate from 0.4.0 onwards missing the third coordinate is incomplete, not a legacy release.
 
 Each coordinate includes its main JAR, sources JAR, Javadoc JAR, flattened consumer POM, and detached OpenPGP signatures. The parent reactor, example Applications and prototypes are not published. There is no separate native coordinate: the runtime embeds the prepared library, ABI/build metadata, Cargo.lock, and committed Cedar patch. The original SDK remains a normal transitive dependency for the declared fallback route.
 
@@ -54,7 +56,7 @@ Build once before merge, test that output, then promote it unchanged. `.github/w
 7. Download outside the checkout, fetch the exact tested commit, and require its Git tree to equal merged main's tree. Only then check out that tested commit and run the existing strict receipt/payload/native verification. A merge commit may have a different SHA, but no source-file difference is allowed. Revalidate the separate qualification against that checkout, bundle and PR run before passing any outputs to the publisher. On refusal restore the main checkout. The original receipt and bytes are not rewritten. **The release tag and signed source/adoption identity point to the actual tested build commit**, not a newly built main commit.
 8. Recheck the three flattened POMs and nine archives with `scripts/check_distribution.py`. Check credentials and import only the authorised signer in an isolated keyring. Check both registries and the existing tag before writes. Reserve only an absent tag for the tested build SHA. For an empty GitHub registry use Maven GPG `sign-and-deploy-file` on copies of the verified originals. Never invoke a producer lifecycle. Reuse a complete matching registry only with its original tag.
 9. Download all twelve GitHub originals and twelve detached signatures independently. Verify exact bytes, SHA-1 sidecars (and MD5 when served) and the authorised signer. Run the [consumer proof](#consumer-configuration). Construct the Central ZIP **only** from those verified downloads: twelve originals, twelve signatures, and MD5, SHA-1, SHA-256 and SHA-512 sidecars for each original, 72 entries. MD5 and SHA-1 are transport requirements, not the trust anchor.
-10. The [Portal Publisher API](https://central.sonatype.org/publish/publish-portal-api/) receives a single multipart `POST /api/v1/publisher/upload` with `publishingType=AUTOMATIC`. There is no validation-only upload. The run prints the non-secret ID and retains `central-deployment-<release-run-id>/deployment.json` before waiting. Monitor that ID on the Portal Deployments page. Poll `POST /api/v1/publisher/status?id=…` every 15 seconds for up to 15 minutes. Require `PUBLISHED`, the same ID and precisely the three Maven coordinates. Allow up to five more minutes for public propagation; only missing files are retriable.
+10. The [Portal Publisher API](https://central.sonatype.org/publish/publish-portal-api/) receives a single multipart `POST /api/v1/publisher/upload` with `publishingType=AUTOMATIC`. There is no validation-only upload. The run prints the non-secret ID and retains `central-deployment-<release-run-id>/deployment.json` before waiting. Monitor that ID on the Portal Deployments page. Poll `POST /api/v1/publisher/status?id=…` every 15 seconds for up to 45 minutes. Require the same ID and `PUBLISHED`. Cross-check any non-empty package URL list against the three Maven coordinates, allowing file qualifiers. Allow up to five more minutes for public propagation; only missing files are retriable. Read the exact group, artifact and version from all three public POMs matched byte-for-byte to the qualified stage. Record those coordinates even if the Portal omits its list.
 11. Download again from public Central, check all twelve originals against the qualified stage, verify [required checksums](https://central.sonatype.org/publish/requirements/) and detached signatures, then run a separate anonymous consumer. Both sets of signatures must match. The stage checks bind the exact POMs, class levels, library isolation and native provenance; byte comparison carries those checks through both registries.
 12. Only after both consumer proofs match the qualified inventories, retain `publication.json` with the registry URLs, deployment ID, build/run identity, qualification hash, original and signature digests, native provenance and consumer evidence. Sign it alongside the original release manifest, adoption properties and checksums. Create a GitHub draft, download and verify all nine assets (four documents and signatures plus public key), then publish it. Remove the ephemeral signing keyring even on failure.
 
@@ -122,7 +124,7 @@ GitHub Maven has no routine automated yank operation in this pipeline. A securit
 After the completed release and both receipts are available, remove the GitHub repository and plugin repository entries for these coordinates. No settings, token, local install or native build is needed. Use Java 25 and the [supported native platform](platform-compatibility.md). Add the following to the appropriate sections of an Application POM:
 
 ```xml
-<properties><kernel.version>0.4.0</kernel.version></properties>
+<properties><kernel.version>0.4.1</kernel.version></properties>
 <dependencies>
   <dependency>
     <groupId>io.github.gmcnicol</groupId>
@@ -173,13 +175,13 @@ Use credentials in private Maven settings, never the POM:
 </server></servers>
 ```
 
-Choose one completed release for the runtime and generator. `0.3.3` does not provide conformance. Do not assume `0.4.0` is available until publication and verification complete. Cedar advisory boundary fixes require 0.3.1 or later; the earlier 0.2.x/0.3.0 coordinates retain the affected SDK and must not be treated as patched. `actions/setup-java` can create that server entry with `server-id: github`; provide `GITHUB_TOKEN` through the environment of the consuming Maven step and grant only `contents: read`/`packages: read`. The published consumer POMs have no unresolved reactor parent or unpublished production dependency.
+Choose one completed release for the runtime and generator. `0.3.3` does not provide conformance. Do not use the incomplete `0.4.0` release as an adoption baseline. Cedar advisory boundary fixes require 0.3.1 or later; the earlier 0.2.x/0.3.0 coordinates retain the affected SDK and must not be treated as patched. `actions/setup-java` can create that server entry with `server-id: github`; provide `GITHUB_TOKEN` through the environment of the consuming Maven step and grant only `contents: read`/`packages: read`. The published consumer POMs have no unresolved reactor parent or unpublished production dependency.
 
 Before adoption, verify the release's source tag, public signing-key fingerprint, detached signatures, JAR hashes, and `kernel-adoption.properties`. Regenerate bindings with the same-version plugin and check the packaged native/patch/lock identities, not just a declared property. `scripts/verify-published-consumer.py` is the release pipeline's empty-repository proof; ordinary consumers do not run the producer native build or use its private staging files.
 
 ### Opting in, upgrading and rolling back
 
-For a completed 0.4.0 or later release, add the following dependency with the **same** `kernel.version` as the runtime and plugin, then [bind both goals and wire the test JVM](taxi-generator.md#opt-in-application-conformance):
+For a completed 0.4.1 or later release, add the following dependency with the **same** `kernel.version` as the runtime and plugin, then [bind both goals and wire the test JVM](taxi-generator.md#opt-in-application-conformance):
 
 ```xml
 <dependency>

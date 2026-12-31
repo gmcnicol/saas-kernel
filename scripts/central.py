@@ -25,7 +25,7 @@ SIGNER = "54C48E9BA81FE545D6122FB6B84C400A7E633730"
 SUBMIT_STEP = "Submit verified GitHub bytes to Central once"
 HOST = "https://central.sonatype.com/api/v1/publisher"
 MAX_RESPONSE = 1024 * 1024
-WAIT_SECONDS = 900
+WAIT_SECONDS = 45 * 60
 POLL_INTERVAL = 15
 
 
@@ -79,8 +79,35 @@ def upload(bundle, version):
     return identifier
 
 
+def coordinates(version):
+    return sorted(f"pkg:maven/{GROUP}/{artifact}@{version}" for artifact in ARTIFACTS)
+
+
+def portal_coordinates(urls, version):
+    # The status endpoint confirms a deployment. The public POMs prove its coordinates.
+    if urls is None or urls == []:
+        print("Central returned no package URLs; checking public POMs", flush=True)
+        return None
+    require(isinstance(urls, list) and all(isinstance(url, str) for url in urls),
+            "Invalid Central package URL list")
+    require(len(set(urls)) == len(urls), "Duplicate Central package URLs")
+    observed = set()
+    for url in urls:
+        base, separator, query = url.partition("?")
+        if separator:
+            qualifiers = query.split("&")
+            require(len({q.partition('=')[0] for q in qualifiers}) == len(qualifiers)
+                    and all(q in {"type=jar", "type=pom", "type=maven-plugin", "classifier=sources",
+                                  "classifier=javadoc"} for q in qualifiers), "Unexpected Central package qualifiers")
+        observed.add(base)
+    expected = coordinates(version)
+    missing = sorted(set(expected) - observed)
+    extra = len(observed - set(expected))
+    require(not missing and not extra, f"Central coordinate mismatch: missing={missing}, unexpected={extra}")
+    return sorted(observed)
+
+
 def wait_published(identifier, version, wait_seconds=WAIT_SECONDS):
-    expected = {"pkg:maven/" + GROUP + "/" + artifact + "@" + version for artifact in ARTIFACTS}
     deadline = time.monotonic() + wait_seconds
     while True:
         body = request("/status", {"id": identifier}, 200)
@@ -89,10 +116,7 @@ def wait_published(identifier, version, wait_seconds=WAIT_SECONDS):
                 "Central deployment identity mismatch")
         state = status.get("deploymentState")
         if state == "PUBLISHED":
-            require(isinstance(status.get("purls"), list) and len(status["purls"]) == len(expected)
-                    and set(status["purls"]) == expected,
-                    "Central returned unexpected published coordinates")
-            return sorted(expected)
+            return portal_coordinates(status.get("purls"), version)
         if state == "FAILED":
             raise ReleaseError("Central validation failed; inspect Portal. Do not resubmit this version")
         require(state in {"PENDING", "VALIDATING", "PUBLISHING"},
@@ -107,9 +131,16 @@ def wait_public(stage, wait_seconds=300):
     # file. Retry incomplete sets; a hash mismatch or other error is fatal.
     deadline = time.monotonic() + wait_seconds
     while True:
-        present = [data is not None for _, data in registry_files(ROOT, stage, "central")]
-        if all(present):
-            return
+        complete = True
+        published = []
+        for name, data in registry_files(ROOT, stage, "central"):
+            if data is None:
+                complete = False
+            elif name.endswith(".pom"):
+                node = pom(data)
+                published.append(f"pkg:maven/{field(node, 'groupId')}/{field(node, 'artifactId')}@{field(node, 'version')}")
+        if complete:
+            return sorted(published)
         require(time.monotonic() < deadline, "Central release is not yet fully visible; inspect Portal")
         print("Waiting for Central registry propagation", flush=True)
         time.sleep(POLL_INTERVAL)
@@ -247,9 +278,12 @@ def submit(work, stage, record, identity):
 def confirm(work, stage, identity):
     checkpoint = load(work / "deployment.json")
     identifier = check_deployment(checkpoint, identity)
-    coordinates = wait_published(identifier, identity["version"])
-    wait_public(stage)
-    save(work / "confirmed.json", {"deployment": identifier, "coordinates": coordinates})
+    version = identity["version"]
+    portal = wait_published(identifier, version)
+    published = wait_public(stage)
+    require(published == coordinates(version) and (portal is None or portal == published),
+            "Central public POM coordinates do not match the release")
+    save(work / "confirmed.json", {"deployment": identifier, "coordinates": published})
 
 
 def consumer_cases(evidence):
@@ -277,8 +311,8 @@ def finish(work, record, identity):
     checkpoint = load(work / "deployment.json")
     identifier = check_deployment(checkpoint, identity)
     confirmation = load(work / "confirmed.json")
-    require(confirmation == {"deployment": identifier, "coordinates": sorted(
-        f"pkg:maven/{GROUP}/{a}@{record['version']}" for a in ARTIFACTS)}, "Mismatched Central confirmation")
+    require(confirmation == {"deployment": identifier, "coordinates": coordinates(record["version"])},
+            "Mismatched Central confirmation")
     consumers = {registry: check_consumer(work, record, registry) for registry in REGISTRIES}
     signatures = {}
     for directory in ("published", "central-published"):
@@ -288,7 +322,8 @@ def finish(work, record, identity):
             verify_signature(path)
             signature = digest(read_file(Path(str(path) + ".asc"), MAX_SIGNATURE))
             require(signatures.setdefault(name, signature) == signature, "Registry signatures differ")
-    save(work / "publication.json", {"schema": 1, **checkpoint, "registries": REGISTRIES,
+    save(work / "publication.json", {"schema": 1, **checkpoint, "coordinates": confirmation["coordinates"],
+                                     "registries": REGISTRIES,
                                      "files": record["files"], "native": record["native"], "signer": SIGNER,
                                      "signatures": signatures, "consumers": consumers})
 
