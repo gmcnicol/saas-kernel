@@ -19,6 +19,43 @@ import org.junit.jupiter.api.io.TempDir;
 class FrameworkTests {
     @TempDir Path work;
 
+    @Test void oneTelemetryCallIsARefusedDestinationNotAnExhaustedGraph() throws Exception {
+        var graph = library(io.sentry.Sentry.class);
+        var sample = compile("""
+                class Sample {
+                    static void report(Throwable failure) { io.sentry.Sentry.captureException(failure); }
+                }
+                """);
+        var failure = assertThrows(MojoFailureException.class, () -> verify(sample, graph));
+        assertTrue(failure.getMessage().contains("SK003: Sample.report")
+                && failure.getMessage().contains("Sentry.captureException")
+                && !failure.getMessage().contains("budget"), failure.getMessage());
+    }
+
+    @Test void predicateFactoryDoesNotPullInEveryArchUnitRule() throws Exception {
+        var graph = library(com.tngtech.archunit.base.DescribedPredicate.class);
+        var sample = compile("""
+                class Sample {
+                    static Object rule() {
+                        return com.tngtech.archunit.base.DescribedPredicate.describe("example", x -> true);
+                    }
+                }
+                """);
+        var failure = assertThrows(MojoFailureException.class, () -> verify(sample, graph));
+        assertTrue(failure.getMessage().contains("SK006: com.tngtech.archunit.base.DescribedPredicate$DescribePredicate.test")
+                && failure.getMessage().contains("java.util.function.Predicate.test")
+                && failure.getMessage().contains("unresolved stored callback")
+                && !failure.getMessage().contains("budget"), failure.getMessage());
+    }
+
+    private Map<Path, String> library(Class<?> type) throws Exception {
+        var jar = Path.of(type.getProtectionDomain().getCodeSource().getLocation().toURI());
+        var graph = Map.of(jar, jar.getFileName().toString());
+        assertTrue(new OperationInventory(Files.createTempDirectory(work, "empty"), Set.of(), graph)
+                .dependencies.isEmpty());
+        return graph;
+    }
+
     private Map<Path, String> runtimeGraph() throws Exception {
         var graph = new LinkedHashMap<Path, String>();
         for (String item : Files.readString(Path.of("target/runtime.txt")).strip().split(File.pathSeparator)) {
@@ -83,7 +120,9 @@ class FrameworkTests {
                 "@org.springframework.cache.annotation.EnableCaching class Use {}"}) {
             var active = compile(source);
             var refusal = assertThrows(MojoFailureException.class, () -> verify(active, graph));
-            assertTrue(refusal.getMessage().contains("SK006:") && refusal.getMessage().contains("budget"),
+            assertTrue(refusal.getMessage().contains("SK006: org.springframework.messaging.")
+                    && refusal.getMessage().contains("AbstractMethodMessageHandler.initHandlerMethods")
+                    && refusal.getMessage().contains("Predicate.test through an unresolved stored callback"),
                     refusal.getMessage());
         }
 

@@ -17,16 +17,23 @@ public final class PackageProbes implements MojoExecutionListener {
         if (!event.getMojo().getClass().getName().equals("io.github.gmcnicol.taxi.ConformanceMojo")) return;
         var artifact = event.getProject().getArtifact();
         var original = artifact.getFile();
+        var properties = event.getSession().getUserProperties();
+        String key = "kernel.conformance.identities";
+        String pins = properties.getProperty(key);
         var result = Path.of(event.getProject().getBuild().getDirectory(), "kernel-conformance/result.properties");
         try {
             for (String name : System.getenv("PACKAGE_PROBES").split(",")) {
                 Path directory = Path.of(System.getenv("PROBE_OUTPUT"), name);
-                Files.createDirectory(directory);
                 Path copy = directory.resolve(original.getName());
-                var process = new ProcessBuilder("python3", System.getenv("PROBE_SCRIPT"), original.toString(),
-                        name, copy.toString()).inheritIO().start();
-                if (process.waitFor() != 0) throw new MojoExecutionException("Cannot prepare " + name);
-                artifact.setFile(copy.toFile());
+                if (name.startsWith("package-")) {
+                    Files.createDirectory(directory);
+                    var process = new ProcessBuilder("python3", System.getenv("PROBE_SCRIPT"), original.toString(),
+                            name, copy.toString()).inheritIO().start();
+                    if (process.waitFor() != 0) throw new MojoExecutionException("Cannot prepare " + name);
+                    artifact.setFile(copy.toFile());
+                } else {
+                    properties.setProperty(key, directory.resolve("identities.properties").toString());
+                }
                 try {
                     event.getMojo().execute();
                     throw new MojoExecutionException("Unexpected conformance pass: " + name);
@@ -36,7 +43,8 @@ public final class PackageProbes implements MojoExecutionListener {
                     Files.move(result, directory.resolve("result.properties"));
                 } finally {
                     artifact.setFile(original);
-                    Files.delete(copy);
+                    properties.setProperty(key, pins);
+                    Files.deleteIfExists(copy);
                 }
             }
         } catch (InterruptedException e) {

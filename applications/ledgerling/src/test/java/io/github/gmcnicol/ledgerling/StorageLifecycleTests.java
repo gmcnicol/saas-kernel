@@ -1,5 +1,6 @@
 package io.github.gmcnicol.ledgerling;
 
+import com.zaxxer.hikari.HikariDataSource;
 import io.github.gmcnicol.kernel.application.*;
 import io.github.gmcnicol.kernel.contract.HttpRouteContract.Registration;
 import io.github.gmcnicol.kernel.contract.MvcRoutes;
@@ -12,11 +13,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.function.Consumer;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.jdbc.core.JdbcTemplate;
-import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.web.servlet.mvc.method.annotation.RequestMappingHandlerMapping;
@@ -44,18 +46,21 @@ class StorageLifecycleTests implements StorageLifecycleContract {
         WorkflowTestDatabase.register(properties::add, postgres::getJdbcUrl, postgres::getUsername, postgres::getPassword);
     }
 
-    private static JdbcTemplate admin(PostgreSQLContainer db) {
-        return new JdbcTemplate(new DriverManagerDataSource(db.getJdbcUrl(), db.getUsername(), db.getPassword()));
-    }
+    private static HikariDataSource fixture;
+
+    @BeforeAll static void openFixture() { fixture = FixtureDatabase.pool(postgres); }
+    @AfterAll static void closeFixture() { fixture.close(); }
 
     public Class<?> application() { return LedgerlingApplication.class; }
     public Kernel kernel() { return kernel; }
     public SemanticBindings bindings() { return bindings; }
-    public JdbcTemplate database() { return admin(postgres); }
+    public JdbcTemplate database() { return new JdbcTemplate(fixture); }
     public void isolated(Consumer<JdbcTemplate> test) {
         try (var db = cluster()) {
             db.start();
-            test.accept(admin(db));
+            try (var pool = FixtureDatabase.pool(db)) {
+                test.accept(new JdbcTemplate(pool));
+            }
         }
     }
 

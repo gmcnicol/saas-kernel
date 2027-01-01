@@ -21,17 +21,22 @@ final class OperationState {
     private Map<String, List<String>> rows() {
         return jdbc.execute((org.springframework.jdbc.core.ConnectionCallback<Map<String, List<String>>>) connection -> {
             var tables = new TreeMap<String, List<String>>();
+            // Rediscover tables each time, then read all rows in one statement without collapsing duplicates.
+            var selects = new java.util.StringJoiner(" UNION ALL ");
             try (var query = connection.createStatement(); var names = query.executeQuery("""
-                    select format('%I.%I', schemaname, tablename) from pg_tables
-                    where schemaname !~ '^pg_' and schemaname <> 'information_schema'
-                    """); var rows = connection.createStatement()) {
+                    select format('%I.%I', schemaname, tablename),
+                           format('select %L, to_jsonb(t)::text from %I.%I t',
+                                  format('%I.%I', schemaname, tablename), schemaname, tablename)
+                    from pg_tables where schemaname !~ '^pg_' and schemaname <> 'information_schema'
+                    """)) {
                 while (names.next()) {
-                    String table = names.getString(1);
-                    var values = new ArrayList<String>();
-                    try (var data = rows.executeQuery("select to_jsonb(t)::text from " + table + " t")) {
-                        while (data.next()) values.add(data.getString(1));
-                    }
-                    tables.put(table, values);
+                    tables.put(names.getString(1), new ArrayList<>());
+                    selects.add(names.getString(2));
+                }
+            }
+            if (!tables.isEmpty()) {
+                try (var query = connection.createStatement(); var data = query.executeQuery(selects.toString())) {
+                    while (data.next()) tables.get(data.getString(1)).add(data.getString(2));
                 }
             }
             return tables;

@@ -30,6 +30,17 @@ The two optional JARs contain no `spring.factories` or Spring `.imports` registr
 
 The Invoker test fork has a 384 MiB maximum Java heap and a 120-second timeout. These are test ceilings, not a prediction for other consumers. The fixture checks the inactive graph, activation by declaration, class literal and cache configuration, and a same-name callback replacement with and without a write. [DependencyBoundaryTests](../taxi-generator/src/test/java/io/github/gmcnicol/taxi/DependencyBoundaryTests.java) independently force aggregate byte, class and method limits, corrupt class data and duplicate definitions. Any incomplete inspection fails before an operation verdict.
 
+## Dependency call edges
+
+Application methods and implicit registrations remain roots. Starting with 0.4.5, ordinary calls select the owner, name and JVM descriptor, including inherited targets and overrides for virtual dispatch. A class reference retains initialisation, not every overload. Local allocations retain their constructors and invoked methods. Arguments, returns, field and array stores, captured receivers and constructor references can expose objects outside the immediate call. The verifier conservatively retains their instance callbacks, including inherited behaviour. If a parent exposes `this`, both existing and later reached receivers must be checked.
+
+The Invoker fixture also compiles two independent single-call Applications. Each empty control uses one resolved JAR and retains no dependency classes. These JARs are test dependencies, not additions to the qualified Spring graph.
+
+- Sentry 8.16.0: `Sentry.captureException` is an external telemetry destination. Direct capture is refused with SK003, not authorised by the library's presence.
+- ArchUnit 1.4.2: `DescribedPredicate.describe` returns a predicate whose `test` delegates to a stored `Predicate`. The verifier cannot establish the receiver across the field. SK006 names the callback rather than exhausting the graph. This is not approval of the factory.
+
+[DependencyBoundaryTests](../taxi-generator/src/test/java/io/github/gmcnicol/taxi/DependencyBoundaryTests.java) change the dependency under the same compiled caller. Dormant static and instance overloads do not spend the method budget. A reached oversized method, ambiguous class, malformed bytecode or exhausted graph still fails. Initialiser, direct, method-reference and escaping callback writes must fail SK002.
+
 ## Controls and limits
 
 [FrameworkTests](../taxi-generator/src/it/framework/src/test/java/io/github/gmcnicol/taxi/FrameworkTests.java) sends the resolved runtime graph through the staged verifier. The positive controls use a controller, HTML escaping, concrete mappings and an Application filter. A module initializer inserting a row must fail SK002. An unknown bean lookup and a same-name replacement JAR adding an automatic registration must fail SK006. Existing dependency and release tests constrain writes and protected output independently.

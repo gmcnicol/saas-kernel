@@ -31,7 +31,12 @@ final class StorageUpgrade {
     }
 
     static void restart(JdbcTemplate db, StorageLifecycleContract adapter, Consumer<StorageLifecycleContract> test) {
-        var admin = (DriverManagerDataSource) db.getDataSource();
+        DriverManagerDataSource admin;
+        try {
+            admin = db.getDataSource().unwrap(DriverManagerDataSource.class);
+        } catch (java.sql.SQLException e) {
+            throw new AssertionError("SK007: restart requires the isolated administrator data source", e);
+        }
         var properties = new HashMap<String, Object>();
         WorkflowTestDatabase.register((name, value) -> properties.put(name, value.get()),
                 admin::getUrl, admin::getUsername, admin::getPassword);
