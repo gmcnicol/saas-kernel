@@ -19,6 +19,70 @@ import org.junit.jupiter.api.io.TempDir;
 class FrameworkTests {
     @TempDir Path work;
 
+    private static final String DECODER = """
+            import org.springframework.security.oauth2.jwt.NimbusJwtDecoder;
+            class Sample {
+                static NimbusJwtDecoder decoder(String uri) {
+                    return NimbusJwtDecoder.withJwkSetUri(uri).build();
+                }
+            }
+            """;
+
+    @Test void onlyTheStockDecoderConstructionHasBoundCallbacks() throws Exception {
+        var graph = runtimeGraph();
+        var sample = compile(DECODER);
+        verify(sample, graph);
+        var jose = library(org.springframework.security.oauth2.jwt.NimbusJwtDecoder.class);
+        var partial = assertThrows(MojoFailureException.class, () -> verify(sample, jose));
+        assertTrue(partial.getMessage().contains("SK006: Sample.decoder")
+                && partial.getMessage().contains("decoder dependencies"), partial.getMessage());
+
+        String factory = "NimbusJwtDecoder.withJwkSetUri(uri)";
+        for (String receiver : java.util.List.of("supplied", factory + ".jwtProcessorCustomizer(processor -> {})",
+                factory + ".discoverJwsAlgorithms()", "(uri.isBlank() ? supplied : " + factory + ")")) {
+            var changed = compile(DECODER.replace(factory, receiver)
+                    .replace("class Sample {", "class Sample { static NimbusJwtDecoder.JwkSetUriJwtDecoderBuilder supplied;"));
+            var failure = assertThrows(MojoFailureException.class, () -> verify(changed, graph));
+            assertTrue(failure.getMessage().contains("SK006: Sample.decoder")
+                    && failure.getMessage().contains("stock decoder builder"), failure.getMessage());
+        }
+        var write = compile("""
+                import org.springframework.security.oauth2.jwt.NimbusJwtDecoder;
+                class Sample {
+                    static NimbusJwtDecoder decoder(String uri, org.springframework.jdbc.core.JdbcTemplate jdbc) {
+                        var decoder = NimbusJwtDecoder.withJwkSetUri(uri)
+                                .build();
+                        jdbc.update("insert into history values (1)");
+                        return decoder;
+                    }
+                }
+                """);
+        var failure = assertThrows(MojoFailureException.class, () -> verify(write, graph));
+        assertTrue(failure.getMessage().contains("SK002: Sample.decoder")
+                && failure.getMessage().contains("writes history"), failure.getMessage());
+    }
+
+    @Test void decoderConstructionRequiresTheReviewedImplementationsWithoutShadows() throws Exception {
+        var graph = runtimeGraph();
+        var sample = compile(DECODER);
+        var substituted = work.resolve("nimbus-jose-jwt-10.9.1.jar");
+        var shadow = compile("package com.nimbusds.jwt.proc; class DefaultJWTProcessor {}");
+        String entry = "com/nimbusds/jwt/proc/DefaultJWTProcessor.class";
+        try (var jar = new JarOutputStream(Files.newOutputStream(substituted))) {
+            jar.putNextEntry(new JarEntry(entry));
+            Files.copy(shadow.resolve(entry), jar);
+        }
+        var replacement = new LinkedHashMap<>(graph);
+        assertTrue(replacement.values().remove(substituted.getFileName().toString()));
+        replacement.put(substituted, substituted.getFileName().toString());
+        graph.put(substituted, "shadow");
+        for (var input : java.util.List.of(replacement, graph)) {
+            var failure = assertThrows(MojoFailureException.class, () -> verify(sample, input));
+            assertTrue(failure.getMessage().contains("SK006: Sample.decoder")
+                    && failure.getMessage().contains("decoder dependencies"), failure.getMessage());
+        }
+    }
+
     @Test void oneTelemetryCallIsARefusedDestinationNotAnExhaustedGraph() throws Exception {
         var graph = library(io.sentry.Sentry.class);
         var sample = compile("""

@@ -41,6 +41,22 @@ The Invoker fixture also compiles two independent single-call Applications. Each
 
 [DependencyBoundaryTests](../taxi-generator/src/test/java/io/github/gmcnicol/taxi/DependencyBoundaryTests.java) change the dependency under the same compiled caller. Dormant static and instance overloads do not spend the method budget. A reached oversized method, ambiguous class, malformed bytecode or exhausted graph still fails. Initialiser, direct, method-reference and escaping callback writes must fail SK002.
 
+## Stock JWT decoder construction
+
+Starting with 0.4.6, SK006 accepts this direct construction on the reviewed Spring Security 7.1.4 graph:
+
+```java
+static NimbusJwtDecoder decoder(String uri) {
+    return NimbusJwtDecoder.withJwkSetUri(uri).build();
+}
+```
+
+The verifier checks both JVM signatures and requires the fresh factory result to be the only receiver of the immediately following `build()`. The reviewed String constructor binds three callbacks: the URI function returns the supplied string, the default algorithm function returns the singleton RS256 set and the processor customizer does nothing. The other constructor accepts functions from outside. A builder loaded from a field, merged from different paths, stored for later, passed through a customizer or obtained through an indirect factory does not have this proof. Use the direct form only if the defaults already meet your requirements. Do not remove required validation or customization to pass this check.
+
+`FrameworkApi.DECODER_DEPENDENCIES` pins the 15 mandatory compile/runtime JARs resolved from `spring-security-oauth2-jose` under the fixture's Boot 4.1.4 dependency management. These include OAuth2 Core and JOSE 7.1.4, Nimbus JOSE + JWT 10.9.1 and Spring Framework 7.0.12. Missing, changed or shadowed implementations invalidate the construction. The pins do not grant other calls framework status. The verifier still checks surrounding Application operations, including a JDBC write after construction.
+
+The fixture compiles the caller and inspects its bytecode. It never runs the decoder, fetches keys or processes a token. This is not approval of the URI, credentials, JWT validation policy, optional providers or subsequent decoder operations.
+
 ## Controls and limits
 
 [FrameworkTests](../taxi-generator/src/it/framework/src/test/java/io/github/gmcnicol/taxi/FrameworkTests.java) sends the resolved runtime graph through the staged verifier. The positive controls use a controller, HTML escaping, concrete mappings and an Application filter. A module initializer inserting a row must fail SK002. An unknown bean lookup and a same-name replacement JAR adding an automatic registration must fail SK006. Existing dependency and release tests constrain writes and protected output independently.
