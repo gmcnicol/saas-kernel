@@ -14,6 +14,8 @@ import org.objectweb.asm.tree.*;
 /** Read class headers once; retain code only for registrations and the transitive Application call graph. */
 final class DependencyBoundary {
     private static final int MAX_BYTES = 2_000_000;
+    private static final int MAX_CLASSES = 512;
+    private static final java.util.regex.Pattern DECLARED_TYPE = java.util.regex.Pattern.compile("L([^;<]+)");
     private static final Set<String> COMPONENTS = Set.of("L" + SPRING + "context/annotation/Configuration;",
             "L" + SPRING + "context/annotation/Import;", "L" + SPRING + "stereotype/Component;",
             "L" + SPRING + "stereotype/Controller;", "L" + SPRING + "stereotype/Service;",
@@ -25,6 +27,7 @@ final class DependencyBoundary {
     private final Map<String, Path> sources = new HashMap<>();
     private final Set<String> ambiguous = new HashSet<>();
     private final Set<Path> frameworks = new HashSet<>();
+    private final Map<Path, Set<String>> deferred = new HashMap<>();
     private final Map<String, List<String>> subtypes = new HashMap<>();
     private final Deque<String> pending = new ArrayDeque<>();
     private final Map<String, Set<String>> annotated = new HashMap<>();
@@ -40,8 +43,12 @@ final class DependencyBoundary {
 
     void expand(Set<String> generated) {
         for (Path path : new TreeSet<>(artifacts.keySet())) {
+            String location = "archive index";
             try (var jar = open(path)) {
-                boolean framework = FrameworkApi.IMPLEMENTATIONS.contains(PackageCheck.sha256(path));
+                String digest = PackageCheck.sha256(path);
+                var optional = FrameworkApi.OPTIONAL_ROOTS.get(digest);
+                if (optional != null) deferred.put(path, optional);
+                boolean framework = FrameworkApi.IMPLEMENTATIONS.contains(digest);
                 if (framework) frameworks.add(path);
                 var entries = jar.versionedStream().iterator();
                 while (entries.hasNext()) {
@@ -54,7 +61,7 @@ final class DependencyBoundary {
                     }
                     if (!file.endsWith(".class") || file.equals("module-info.class")) continue;
                     if (sources.size() >= 150_000) {
-                        unsupported(path, "class index");
+                        unsupported(path, "class index limit 150000 at " + file);
                         return;
                     }
                     String owner = file.substring(0, file.length() - 6);
@@ -63,10 +70,15 @@ final class DependencyBoundary {
                         inventory.violations.add("SK006: " + artifacts.get(path) + " shadows generated class " + owner
                                 + "; retain only the current generated binding");
                     }
-                    if (!framework) header(read(jar, owner), owner);
+                    if (!framework) {
+                        location = "class " + owner;
+                        header(read(jar, owner), owner);
+                        location = "archive index";
+                    }
                 }
             } catch (IOException | RuntimeException failure) {
-                unsupported(path, "class index");
+                unsupported(path, "unreadable " + location);
+                return;
             }
         }
         // Expand composed stereotypes and job annotations, including uses in other modules.
@@ -77,7 +89,6 @@ final class DependencyBoundary {
         }
         annotated.clear();
         pending.addAll(new TreeSet<>(registrations));
-        pending.addAll(inventory.classes.keySet());
         for (String api : LIFECYCLE.keySet()) pending.addAll(subtypes.getOrDefault(api, List.of()));
         for (String api : List.of(SPRING + "beans/factory/config/BeanPostProcessor",
                 SPRING + "beans/factory/FactoryBean", SPRING + "beans/factory/support/BeanDefinitionRegistryPostProcessor",
@@ -87,6 +98,18 @@ final class DependencyBoundary {
             pending.addAll(subtypes.getOrDefault(api, List.of()));
         }
 
+        // Defer only the reviewed implicit seeds, never an Application edge or an ambiguous definition.
+        if (!deferred.isEmpty()) {
+            pending.removeIf(owner -> !ambiguous.contains(owner)
+                    && deferred.getOrDefault(sources.get(owner), Set.of()).contains(owner));
+            subtypes.forEach((parent, children) -> {
+                Path source = sources.get(parent);
+                if (deferred.containsKey(source)) {
+                    for (String child : children) if (!source.equals(sources.get(child))) pending.add(child);
+                }
+            });
+        }
+        pending.addAll(inventory.classes.keySet());
         int remaining = MAX_BYTES;
         var seen = new HashSet<String>();
         while (!pending.isEmpty()) {
@@ -100,33 +123,48 @@ final class DependencyBoundary {
             if (type == null) {
                 Path path = sources.get(owner);
                 if (path == null || frameworks.contains(path)) continue;
+                // Any reached class restores its entire callback group before a verdict is possible.
+                var roots = deferred.remove(path);
+                if (roots != null) pending.addAll(roots);
                 try (var jar = open(path)) {
-                    remaining -= Math.toIntExact(jar.getJarEntry(owner + ".class").getSize());
-                    if (remaining < 0 || inventory.dependencies.size() >= 512) {
-                        unsupported(path, owner);
+                    long size = jar.getJarEntry(owner + ".class").getSize();
+                    int count = inventory.dependencies.size();
+                    if (count >= MAX_CLASSES) {
+                        unsupported(path, "dependency class budget " + MAX_CLASSES + " exhausted before " + owner);
                         return;
                     }
+                    if (size > remaining) {
+                        unsupported(path, "aggregate byte budget " + MAX_BYTES + " exhausted: " + (MAX_BYTES - remaining)
+                                + " bytes in " + count + " classes; next " + owner + " needs " + size + " bytes");
+                        return;
+                    }
+                    remaining -= Math.toIntExact(size);
                     type = new ClassNode();
                     read(jar, owner).accept(type, ClassReader.SKIP_FRAMES);
                     for (var method : type.methods) {
-                        if (method.instructions.size() > 4096
-                                || (long) method.instructions.size() * (method.maxLocals + method.maxStack) > 1_000_000) {
-                            unsupported(path, owner + "." + method.name);
+                        int instructions = method.instructions.size();
+                        if (instructions > 4096 || (long) instructions * (method.maxLocals + method.maxStack) > 1_000_000) {
+                            String limit = instructions > 4096 ? "instruction limit 4096" : "frame budget 1000000";
+                            unsupported(path, "method " + limit + " exceeded at " + owner + "." + method.name + method.desc);
                             return;
                         }
                     }
                     inventory.classes.put(owner, type);
                     inventory.dependencies.put(owner, artifacts.get(path));
                 } catch (IOException | RuntimeException failure) {
-                    unsupported(path, owner);
-                    continue;
+                    unsupported(path, "unreadable class " + owner);
+                    return;
                 }
             }
             pending.addAll(subtypes.getOrDefault(owner, List.of()));
             pending.addAll(type.interfaces);
             if (type.superName != null) pending.add(type.superName);
             annotations(type.visibleAnnotations);
+            if (!deferred.isEmpty()) {
+                for (var field : type.fields) optionalTypes(field.desc, field.signature);
+            }
             for (var method : type.methods) {
+                if (!deferred.isEmpty()) optionalTypes(method.desc, method.signature);
                 annotations(method.visibleAnnotations);
                 for (var node : method.instructions) {
                     if (node instanceof MethodInsnNode invoke) pending.add(invoke.owner);
@@ -141,8 +179,8 @@ final class DependencyBoundary {
         }
     }
 
-    private void unsupported(Path path, String location) {
-        inventory.violations.add("SK006: " + artifacts.get(path) + " cannot bound " + location
+    private void unsupported(Path path, String reason) {
+        inventory.violations.add("SK006: " + artifacts.get(path) + " " + reason
                 + "; supply a readable, statically traceable dependency within inspection limits");
     }
 
@@ -166,9 +204,33 @@ final class DependencyBoundary {
     private void annotations(List<AnnotationNode> annotations) {
         if (annotations == null) return;
         for (var annotation : annotations) {
+            if (!deferred.isEmpty() && activatesOptionalBeans(annotation)) {
+                deferred.values().forEach(pending::addAll);
+                deferred.clear();
+            }
             reference(Type.getType(annotation.desc));
             reference(annotation.values);
         }
+    }
+
+    // Injection can name an optional implementation without an invocation or a class literal.
+    private void optionalTypes(String descriptor, String signature) {
+        var types = DECLARED_TYPE.matcher(signature == null ? descriptor : descriptor + signature);
+        while (types.find()) {
+            String owner = types.group(1);
+            if (deferred.containsKey(sources.get(owner))) pending.add(owner);
+        }
+    }
+
+    private static boolean activatesOptionalBeans(AnnotationNode annotation) {
+        return switch (annotation.desc) {
+            case "L" + SPRING + "cache/annotation/EnableCaching;",
+                    "L" + SPRING + "context/annotation/ComponentScan;",
+                    "L" + SPRING + "context/annotation/ComponentScans;" -> true;
+            case "L" + SPRING + "boot/autoconfigure/SpringBootApplication;" -> annotation.values != null
+                    && (annotation.values.contains("scanBasePackages") || annotation.values.contains("scanBasePackageClasses"));
+            default -> false;
+        };
     }
 
     private void header(ClassReader reader, String owner) {
