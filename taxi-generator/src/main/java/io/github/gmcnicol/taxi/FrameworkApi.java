@@ -47,7 +47,64 @@ final class FrameworkApi {
             "1deee612104ce85ec815076b80578cd8e82c07067e122068f09fbfef860b3cb1", // spring-security-web-7.1.0.jar
             "57e8fdb6de949e7ec2617683fec03af0253bdbdf4bf3d2651a926a94413df283", // spring-tx-7.0.8.jar
             "4d4ed7ecb0453d25d735ea27d025ea36b003c3d29cb7d006bedd6d5188a2f5c0", // spring-web-7.0.8.jar
-            "48f7e1e2d0d46e98ed3fa30d5a64cb1f7ed2aa339a82edcd87289ed8ff216f04"); // spring-webmvc-7.0.8.jar
+            "48f7e1e2d0d46e98ed3fa30d5a64cb1f7ed2aa339a82edcd87289ed8ff216f04", // spring-webmvc-7.0.8.jar
+            // Boot 4.1.4 / Modulith 2.1.1: see docs/framework-qualification.md and the framework Invoker fixture.
+            "fee219cab933205bfcebf35a6a4d840d5ec5d09a34d3e82d2f040c24d396cecb", // spring-aspects-7.0.12.jar
+            "eb04ece1d698254b9b488dca9c330023ed99074f8b32e7e00fdedb0dcf9336b0", // spring-orm-7.0.12.jar
+            "99fa426cf4fe7ee43103ec61f2c7a1ca80204c211d559acb0e795ff2eb97de0f", // spring-security-oauth2-resource-server-7.1.4.jar
+            "925583a256e5be730f9b58b86c76f63ab25f26e1a43ff52544de60418653a229", // jackson-databind-3.1.9.jar
+            "fe8e64d39212ee41699d7878c1b5aababd97484891be6bbc4cb02c4da0d02851", // micrometer-observation-1.17.4.jar
+            "1a0278668b6668ca949c942e840b981eb0db6516e7d6f6497ba2fc518be71d92", // spring-aop-7.0.12.jar
+            "41941fd5b9c496ebfb7592bd6e03a127584efe705e5f596e43c1291c1240bbba", // spring-beans-7.0.12.jar
+            "28c9bafe94e6d85199456a823627694769f99e265d15062a70a31434571e60c7", // spring-boot-4.1.4.jar
+            "3762cbf4b8fd134c46aa4b2562ef299cd77230339845f3d56d545b05a8a1b444", // spring-boot-actuator-4.1.4.jar
+            "b913a3d16bb4ca9f16af7988a258136f803fec709a253fe149d578716b2b7748", // spring-boot-actuator-autoconfigure-4.1.4.jar
+            "5751040ef2575439da0e05cacc936535a89c507ce44c1b2b5fff06694db1dca8", // spring-boot-autoconfigure-4.1.4.jar
+            "c88c8ade55928052e873880e4bb84b284e1c5f8088f2061b4df578277c16ed1e", // spring-boot-data-commons-4.1.4.jar
+            "9d6f7dce989b6164e2adbb84502cc43b96757cb95bb82bd1c8458f1be6000e74", // spring-boot-data-jpa-4.1.4.jar
+            "5acc980003b2521c4a4ef3f8ea7f109ce70f349c6852435001358d158962373e", // spring-boot-flyway-4.1.4.jar
+            "d218ad8302661dbbf501a8faf7d787a74d4cbeb19f1de5c9bd3196427944281a", // spring-boot-health-4.1.4.jar
+            "e6dbd34db57462f5005df05c0f5890b56823efd80df755ba07297ca2ff80f4ca", // spring-boot-hibernate-4.1.4.jar
+            "d7c5de6c6fa85dadf8c9fb9e367cab887187f9c2ad9e54800fc42faf91906f06", // spring-boot-http-converter-4.1.4.jar
+            "e13b04bcf0b292d9a873a1f9593edb88157ebadacc95c094daefada50a5032a1", // spring-boot-jackson-4.1.4.jar
+            "a82b69183b3355d0cb143a685a79acaceda56dea128e85ea47b99aedbf1a07d4", // spring-boot-jarmode-tools-4.1.4.jar
+            "ecf327d7fa3621c98847764f70a3b735295d0c1a9f46dc8118784300eaa9ce5a", // spring-boot-jdbc-4.1.4.jar
+            "2f65e9fed820d407dabb1969e8a3720d29edb1f4a6c1a013e05318206a76c829", // spring-boot-jpa-4.1.4.jar
+            "55e6cfe7740cd0698a4c2fa61217b765f5bc62b3650bc3a49a5d55cc64518457", // spring-boot-micrometer-metrics-4.1.4.jar
+            "40f051ba0e6a1a19026ecae25f4440a834ec32b598ef34ee091627b5deb3ba53", // spring-boot-micrometer-observation-4.1.4.jar
+            "dff082c7a363a1dc86861ffda2b758bb9b8d39e5626e59f7c360c5230b24dc4e", // spring-boot-micrometer-tracing-4.1.4.jar
+            "b431aa64f5414fa639514bbd286970f6085dd577a5c28ed97135c6cffca4da20", // spring-boot-micrometer-tracing-opentelemetry-4.1.4.jar
+            "e72e63ac3af90f7f70da5d25e196b34c51ada7523fb269c96a8ca75c033a2f97", // spring-boot-opentelemetry-4.1.4.jar
+            "4e7841425e4b4374565392229dfc306a87dc7bc4c67dc3e2ebbdff65ca83096d", // spring-boot-persistence-4.1.4.jar
+            "c7b72ee83b0cc0cd474a5453eaaae107d4115d7261af0a575f07d81f0a125aee", // spring-boot-security-4.1.4.jar
+            "36ca7348f93c3523aa0c7df7dca21edd1bb26ae9beecac895bce24e90a403829", // spring-boot-security-oauth2-resource-server-4.1.4.jar
+            "f8ca894a513ace8f530aeee479529e09e24d90b1d37cf1daf3d9f47a19588a58", // spring-boot-servlet-4.1.4.jar
+            "f11a442f9a576f5b43b2bfd3ad8a0721d3ca5943890d6c61c141f100b6e40c99", // spring-boot-sql-4.1.4.jar
+            "1f51bf4dcb6b77390a0a11be7483a220c0c2d62261627c6ed46866fac622527f", // spring-boot-thymeleaf-4.1.4.jar
+            "b6622d1e408e4147607a35d2a394993cc37446f87e6299ec75a5bd2fa8d7a594", // spring-boot-tomcat-4.1.4.jar
+            "d77479bd52c5f25e833b55216572c16c236a89e7f3e5053ab55a648bd370d2b0", // spring-boot-transaction-4.1.4.jar
+            "b4b856e93712619eb1b7435e8af29e20f15a411cf715569dae0fc31be6e8bac2", // spring-boot-validation-4.1.4.jar
+            "4110c08806f28cd6b72895899300f44edea8527f5cd06a67423d861522511111", // spring-boot-web-server-4.1.4.jar
+            "1944827136575d1fe5af2bbc9441f44e47013ca2c40d40d0413ae098f56ad454", // spring-boot-webmvc-4.1.4.jar
+            "5697d1ce7fbe6b8477a634dc823152c585982e9e89ee5b42092781d4456437dd", // spring-context-7.0.12.jar
+            "b3e8b293e671feac44cafc19453efc3ddc67d2f69ac98a2a4345f2c573d8e2ec", // spring-core-7.0.12.jar
+            "51c68bd437ea14c98fd1cad7c40fae1afe0c8dff8a14e241760f0a8313584c61", // spring-data-commons-4.1.4.jar
+            "a923bace42d05230d4aaf165db2c6badcaa135901f49a0d50f9efcab2af9f9a4", // spring-data-jpa-4.1.4.jar
+            "a267c8e919147b561d3fcfa9a8ba8cf2a155ac8e0516b9580788c5a57263c5ac", // spring-expression-7.0.12.jar
+            "05c7ed86645214d64857729838e9c331b32cf49d71a702d0e31fbda5e04e376f", // spring-jdbc-7.0.12.jar
+            "49f749e1461ad8024cd3e987bbe9b3b3d5dd1cf31034b59c60dda4b9fb41c3e4", // spring-modulith-actuator-2.1.1.jar
+            "235b6d0a3cc43c2b5ece010df0e34a69bc0662982d4de9cc741185c73bff6c4a", // spring-modulith-core-2.1.1.jar
+            "ba89cc2edefc997ddab319aa0839709ab3647108296f53e00fcb1d13e91fef42", // spring-modulith-moments-2.1.1.jar
+            "3c946cd7df1b701b9b6a922f14ab9d76d47dcab0f46b9ac30e06ebf9656df18e", // spring-modulith-observability-core-2.1.1.jar
+            "a70f9e6437ce9d640bdce1914857456e12333f3cede588974641da09bcc08d10", // spring-modulith-runtime-2.1.1.jar
+            "58fe0a922eb6b9a5f1d24bcfb09012dccc1db7388668abb4ed9167f3e50de75b", // spring-security-config-7.1.4.jar
+            "b78d4d1c5906cc75f28c1cb3a6c8244b65874222a677e0720f29276cafde2e2e", // spring-security-core-7.1.4.jar
+            "0927882aadae5056721a56f260a460598883c150b29aaf4172ddd367170f18d3", // spring-security-crypto-7.1.4.jar
+            "9fd41da6bb2da054df2ff229932f4cd827f1266f4c82f117d55c600511d424e9", // spring-security-web-7.1.4.jar
+            "306ed18e1bcad44343d45edc01191209f4efc30ec272ebd004f186a4ab6c1f90", // spring-tx-7.0.12.jar
+            "9515099502f25beae577ccb1dc59cb52e98ad728679d5a403c63b6f735a7085a", // spring-web-7.0.12.jar
+            "1dbd085b0107fcecfd03ca2328d42683ddc1111627748ea819594a8c9eeef369", // spring-webmvc-7.0.12.jar
+            "0743278a16033d44e83f70dd26f5a7cfad2d8d7f6068c76cfc3201c89a1323a9"); // tomcat-embed-core-11.0.30.jar
 
     private static final Pattern PLATFORM_TYPES = Pattern.compile(
             "java/lang/(Object|Record|Enum|Iterable|Runnable|AutoCloseable|Comparable|String|StringBuilder|StringBuffer|"
@@ -115,6 +172,8 @@ final class FrameworkApi {
             case SPRING + "security/web/csrf/CsrfToken" -> name.matches("getParameterName|getToken");
             case SPRING + "transaction/support/TransactionTemplate" -> name.matches("<init>|execute|executeWithoutResult");
             case SPRING + "util/MultiValueMap" -> name.matches("get|getFirst");
+            case SPRING + "web/filter/GenericFilterBean", SPRING + "web/filter/OncePerRequestFilter" ->
+                    name.equals("<init>") && target.desc().equals("()V");
             case SPRING + "web/util/HtmlUtils" -> name.equals("htmlEscape");
             case "io/micrometer/observation/Observation" -> name.matches("error|start|stop");
             case "tools/jackson/databind/JsonNode" -> name.matches("asText|at|forEach|get|has|isArray|isEmpty|isNull|"

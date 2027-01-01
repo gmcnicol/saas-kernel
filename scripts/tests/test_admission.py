@@ -14,7 +14,7 @@ import admit_application as launcher
 from evidence_double import proofs
 from release import CONTRACT, GENERATOR, RUNTIME, ReleaseError, digest, properties
 
-MODULE = 'io.github.gmcnicol:ledgerling:jar:0.4.2'
+MODULE = 'io.github.gmcnicol:ledgerling:jar:0.4.3'
 
 
 def synthetic_control(base, producers, profile='filing/1.0'):
@@ -78,7 +78,7 @@ class AdmissionTests(unittest.TestCase):
         fields.update(self.override)
         target = self.app / 'target'
         (target / 'kernel-conformance').mkdir(parents=True)
-        (target / 'ledgerling-0.4.2.jar').write_bytes(b'jar')
+        (target / 'ledgerling-0.4.3.jar').write_bytes(b'jar')
         (target / 'kernel-conformance/result.properties').write_text(''.join(f'{k}={v}\n' for k, v in fields.items()))
         if self.withdraw:
             (self.base / 'active').unlink()
@@ -93,6 +93,28 @@ class AdmissionTests(unittest.TestCase):
             self.assertEqual(self.launch()['application'], digest(b'jar'))
         with self.assertRaises(ReleaseError):
             self.launch()
+
+    def test_condition_handler_and_distinct_proof_are_required_for_shared_paths(self):
+        other = self.base / 'aliases'
+        other.mkdir()
+        self.control, self.check = synthetic_control(other, (self.control / 'producers.properties').read_bytes(),
+                                                     'filing-alias/1.0')
+        self.launch()
+        fields = properties((self.app / 'target/kernel-conformance/result.properties').read_bytes())
+        pins = properties((self.control / 'review/profile.properties').read_bytes())
+        for condition, changed, handler, sibling in (
+                (';p=fragment;', ';p=other;', '.fragment(', '.html('),
+                (';c=application/json;', ';c=text/plain;', '.invokeJson(', '.invoke(')):
+            key = next(k for k, v in fields.items() if k.endswith('.case') and condition in v)
+            case = fields[key]
+            other_case = next(v for k, v in fields.items() if k.endswith('.case') and sibling in v
+                              and v.split('|')[3] == case.split('|')[3])
+            for value in (case.replace(condition, changed), case.replace(handler, sibling), other_case):
+                with self.subTest(case=value), self.assertRaises(ReleaseError):
+                    launcher.check_operations(MODULE, {**fields, key: value}, pins)
+            without = {k: v for k, v in fields.items() if not k.startswith(key.removesuffix('case'))}
+            with self.assertRaises(ReleaseError):
+                launcher.check_operations(MODULE, without, pins)
 
     def test_unavailable_changed_or_withdrawn_currency(self):
         self.withdraw = True

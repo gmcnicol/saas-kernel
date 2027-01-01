@@ -24,7 +24,7 @@ def main():
     harness = runpy.run_path(str(ROOT / 'scripts/test-conformance.py'))
     with tempfile.TemporaryDirectory() as tmp:
         app = Path(tmp) / 'previous'
-        harness['consumer'](app, ET.parse(ROOT / 'pom.xml').getroot(), '0.4.2')
+        harness['consumer'](app, ET.parse(ROOT / 'pom.xml').getroot(), '0.4.3')
         workflows(app, False)
         anchor = '    public Scope scope() {'
         replace(app / TEST / 'StorageLifecycleTests.java', anchor,

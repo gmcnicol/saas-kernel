@@ -31,8 +31,9 @@ final class OperationProof {
                     // A single live dispatch cannot prove alternative calls through a shared helper or callback.
                     throw missing(site);
                 }
-                String route = RouteChecks.route(inventory, entry);
-                if (sites.put(route, call) != null) throw missing(route + " " + site);
+                for (String route : RouteChecks.routes(inventory, entry)) {
+                    if (sites.put(route, call) != null) throw missing(route + " " + site);
+                }
             }
         }
 

@@ -45,7 +45,7 @@ Use a disposable worker with trusted Java, Maven, settings, dependencies, clock,
 
 The directory contains exactly `approval.properties` and `profile.properties`, regular files, each at most 1 MiB. Use Java properties (ASCII, escaped Unicode if necessary), one field per line, no duplicate keys, no blank values. Hash original bytes including comments and line endings. No aliases, wildcard versions or classpath fallback. See [ConformanceProfile](../acceptance-contract/src/main/java/io/github/gmcnicol/kernel/contract/ConformanceProfile.java) and [ProfileInputs](../taxi-generator/src/main/java/io/github/gmcnicol/taxi/ProfileInputs.java).
 
-Both files require the same `schema=1`, `application=groupId:artifactId` (stable Maven identity without release version), `profile` (stable identifier), `version=1.<nonnegative integer>` and `rules=SK001-SK009/0.4.2`. One exact rule set per approval. The approval alone adds:
+Both files require the same `schema=1`, `application=groupId:artifactId` (stable Maven identity without release version), `profile` (stable identifier), `version=1.<nonnegative integer>` and `rules=SK001-SK009/0.4.3`. One exact rule set per approval. The approval alone adds:
 
 - `sha256`: lowercase SHA-256 of `profile.properties`; `authority` and `provenance`: non-secret reviewer and immutable review identifiers.
 - `from`, `until`: UTC instants, inclusive start, exclusive end. The independently pinned approval selects the exact version, not the highest available one.
@@ -65,6 +65,22 @@ The profile alone adds these required fields:
 | `exceptions=none` | No invariant waivers. The separate, narrow [technical-operation review](conformance.md#narrow-technical-operations) remains independently required where applicable. |
 
 SK007 rejects missing, ambiguous, unpinned, incompatible, changed or stale inputs. SK005 checks semantic ownership. SK008 checks binary identity. SK009 reconciles current proofs against the observed registrations and contracts. Generation can refuse before there is a module report. Restore the independently reviewed inputs and rerun; never update the expected checksum just to match a failing candidate.
+
+## MVC dispatch identity
+
+Use the same keys in `routes`, schema 2 `operations.<Action>`, `@HttpRouteContract.Covers`, the test adapter and operation receipts. In `routes` append a space and the fully qualified handler name. Simple unconstrained operations retain `VERB /path`. Conditions add a versioned suffix with fields in the order shown; omit unused fields.
+
+```text
+GET /items
+GET /items;mvc1;p=fragment;r=text/html
+POST /items;mvc1;c=application/json;r=text/event-stream
+POST /items;mvc1;c=application/x-www-form-urlencoded;r=text/event-stream
+```
+
+- `p` is one required query parameter name, not a payload value. `c` is one consumed media type. `r` is the produced media type. Use concrete lowercase types without wildcards, parameters or negation. Multiple consumed types require **separate** cases.
+- The verifier expands direct verb annotations or explicit `@RequestMapping(method=...)`, including class path prefixes. Each path, verb and request media alternative is distinct. Limits: 16 values per annotation attribute and 64 combinations per handler. Use simple absolute paths and named variables. Do not rely on ambiguous templates, overlapping presence tests, implicit verbs, headers, version negotiation, custom conditions or competing response formats. Unrepresentable dispatch is refused. Identifying a method does not add a new execution mode: live protected operations are still GET presentation and POST acceptance.
+- Supply the actual Spring mapping and method to `MvcRoutes.registrations(mapping, handler.getMethod())` in the HTTP and storage adapters. Do not discard conditions. Use the key to select the request, not as a literal URL. Exercise each distinct handler with fresh state, authorisation and denial checks. The [synthetic comparison](../scripts/conformance_fixtures.py) uses separate offers and subjects for its form and JSON workers. The [HTTP contract](../acceptance-contract/src/main/java/io/github/gmcnicol/kernel/contract/HttpRouteContract.java) compares the registration snapshot before and after probing; the run digest includes the handler descriptor and each operation.
+- Adding or changing a path, method, condition, handler or assignment requires a new independent profile review and pin. In particular, upgrade existing media-constrained mappings even when only one handler is present. A shared verb and path, a passing sibling or a renamed proof cannot substitute for the actual case.
 
 ## Evolution and limits
 

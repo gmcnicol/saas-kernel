@@ -50,16 +50,20 @@ final class HttpOperationProof {
                 && uri.getPort() == app.applicationPort() && "http".equals(uri.getScheme()),
                 "SK009: probe the running Application");
         boolean worker = request.method().equals("POST");
-        String actual = request.method() + " " + uri.getRawPath();
-        assertEquals(worker ? route.replaceFirst("\\{\\w+}", s.offer().toString()) : route, actual,
-                "SK009: wrong request path");
+
         var credentials = request.headers().allValues("Authorization");
         assertTrue(credentials.size() == 1 && !credentials.getFirst().isBlank());
         var unchanged = new OperationState(db);
         var handlers = app.registeredRoutes().stream()
-                .filter(r -> route.equals(r.verb() + " " + r.pattern())).toList();
+                .filter(r -> route.equals(r.key())).toList();
         assertEquals(1, handlers.size(), "SK009: ambiguous dispatch");
-        expectedHandler = handlers.getFirst().handler();
+        var registration = handlers.getFirst();
+        expectedHandler = registration.handler();
+        assertEquals(registration.verb(), request.method(), "SK009: wrong request method");
+        String pattern = registration.pattern();
+        assertEquals(worker ? pattern.replaceFirst("\\{\\w+}", s.offer().toString()) : pattern, uri.getRawPath(),
+                "SK009: wrong request path");
+        MvcRoutes.checkRequest(registration, request);
         var results = new java.util.StringJoiner(",");
         deny(request, null, unchanged, enabled);
         results.add("anonymous");
@@ -259,6 +263,7 @@ final class HttpOperationProof {
         assertTrue(original.request().uri().equals(s.request().uri()) && "POST".equals(s.request().method())
                 && original.tenant().equals(s.tenant()) && original.actor().equals(s.actor())
                 && original.offer().equals(s.offer()) && !original.intent().equals(s.intent()));
+        assertEquals(original.request().headers().allValues("Content-Type"), s.request().headers().allValues("Content-Type"));
         var accepted = allowed(s.request(), s, action, s.actor().id(), true);
         s.failOnce().run();
         var before = new OperationState(db);

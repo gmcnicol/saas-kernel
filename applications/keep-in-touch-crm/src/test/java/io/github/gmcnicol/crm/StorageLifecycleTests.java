@@ -3,6 +3,7 @@ package io.github.gmcnicol.crm;
 import io.github.gmcnicol.crm.bindings.io.github.gmcnicol.crm.*;
 import io.github.gmcnicol.kernel.application.*;
 import io.github.gmcnicol.kernel.contract.HttpRouteContract.Registration;
+import io.github.gmcnicol.kernel.contract.MvcRoutes;
 import io.github.gmcnicol.kernel.contract.StorageLifecycleContract;
 import io.github.gmcnicol.kernel.contract.WorkflowTestDatabase;
 import io.github.gmcnicol.kernel.semanticpack.SemanticBindings;
@@ -61,9 +62,8 @@ class StorageLifecycleTests implements StorageLifecycleContract {
     public List<Registration> storageRoutes() {
         var routes = new java.util.ArrayList<Registration>();
         requestMappingHandlerMapping.getHandlerMethods().forEach((mapping, handler) -> {
-            for (var verb : mapping.getMethodsCondition().getMethods())
-                for (String path : mapping.getPatternValues())
-                    routes.add(new Registration(verb.name(), path, handler.getMethod()));
+            if (!mapping.getMethodsCondition().getMethods().isEmpty())
+                routes.addAll(MvcRoutes.registrations(mapping, handler.getMethod()));
         });
         return routes;
     }

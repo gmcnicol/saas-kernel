@@ -30,7 +30,13 @@ public interface HttpRouteContract {
     @Retention(RetentionPolicy.RUNTIME)
     @interface Covers { String[] value(); }
 
-    record Registration(String verb, String pattern, Method handler) {}
+    record Registration(String verb, String pattern, Method handler, String conditions) {
+        public Registration(String verb, String pattern, Method handler) {
+            this(verb, pattern, handler, "");
+        }
+
+        public String key() { return verb + " " + pattern + conditions; }
+    }
     record Dispatch(Method handler, String actor) {}
     record ExpectedState(java.util.Map<String, Object> projectionChanges, java.util.Map<String, Object> candidate) {}
     record Scenario(HttpRequest request, String tenant, Principal actor, String subject, UUID snapshot,
@@ -80,8 +86,7 @@ public interface HttpRouteContract {
     private TreeMap<String, String> registrations() {
         var methods = new TreeMap<String, String>();
         for (var mapping : registeredRoutes()) {
-            String route = mapping.verb() + " " + mapping.pattern();
-            assertNull(methods.put(route, identity(mapping.handler())), "SK006: ambiguous HTTP registration");
+            assertNull(methods.put(mapping.key(), identity(mapping.handler())), "SK006: ambiguous HTTP registration");
         }
         return methods;
     }
