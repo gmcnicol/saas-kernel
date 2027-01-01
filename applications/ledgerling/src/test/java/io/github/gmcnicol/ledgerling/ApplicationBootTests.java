@@ -2,6 +2,7 @@ package io.github.gmcnicol.ledgerling;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import com.zaxxer.hikari.HikariDataSource;
 import java.net.URI;
 import io.github.gmcnicol.kernel.application.ActionType;
 import io.github.gmcnicol.kernel.application.Principal;
@@ -29,6 +30,8 @@ import io.github.gmcnicol.kernel.application.TypedSubject;
 import io.github.gmcnicol.ledgerling.bindings.io.github.gmcnicol.ledgerling.FilingId;
 import io.github.gmcnicol.ledgerling.bindings.io.github.gmcnicol.ledgerling.FilingProjection;
 import io.github.gmcnicol.ledgerling.bindings.io.github.gmcnicol.ledgerling.LedgerlingActions;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -41,7 +44,6 @@ import org.springframework.security.core.userdetails.User;
 import org.springframework.security.core.userdetails.UserDetailsService;
 import org.springframework.security.provisioning.InMemoryUserDetailsManager;
 import org.springframework.jdbc.core.JdbcTemplate;
-import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -119,10 +121,13 @@ class ApplicationBootTests implements HttpRouteContract {
     @Override public ConfigurableApplicationContext application() { return context; }
     @Override public Dispatch takeDispatch() { return users.dispatches.remove(); }
     @Override public String otherActorId() { return "other-accountant"; }
-    @Override public JdbcTemplate owner() {
-        return new JdbcTemplate(new DriverManagerDataSource(
-                postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword()));
-    }
+
+    private static HikariDataSource fixture;
+
+    @BeforeAll static void openFixture() { fixture = FixtureDatabase.pool(postgres); }
+    @AfterAll static void closeFixture() { fixture.close(); }
+
+    @Override public JdbcTemplate owner() { return new JdbcTemplate(fixture); }
     @Override public List<ActionType<?, ?, ?>> actions() {
         return List.of(LedgerlingActions.RECORD_RECORDS_RECEIVED, LedgerlingActions.START_PREPARATION);
     }
@@ -210,8 +215,7 @@ class ApplicationBootTests implements HttpRouteContract {
 
     @Test
     void bootsKernelAndBothMigrationStreams() {
-        var jdbc = new JdbcTemplate(new DriverManagerDataSource(
-                postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword()));
+        var jdbc = owner();
 
         assertThat(jdbc.queryForObject("select count(*) from kernel.flyway_kernel_schema_history where version = '1'", Integer.class)).isOne();
         assertThat(jdbc.queryForObject("select count(*) from flyway_application_schema_history where version = '1'", Integer.class)).isOne();
@@ -222,8 +226,7 @@ class ApplicationBootTests implements HttpRouteContract {
 
     @Test
     void servesOutstandingFilingsFromApplicationOwnedIndexedProjectionWithoutKernelEvaluation() {
-        var admin = new JdbcTemplate(new DriverManagerDataSource(
-                postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword()));
+        var admin = owner();
         int snapshotsBefore = admin.queryForObject("SELECT count(*) FROM kernel.typed_evaluation_snapshot", Integer.class);
         admin.update("""
                 INSERT INTO ledger_filing_projection

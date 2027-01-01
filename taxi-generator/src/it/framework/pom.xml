@@ -32,6 +32,9 @@
     <dependency><groupId>org.ow2.asm</groupId><artifactId>asm-tree</artifactId><version>9.9.1</version><scope>test</scope></dependency>
     <dependency><groupId>org.apache.maven</groupId><artifactId>maven-plugin-api</artifactId><version>3.9.11</version><scope>test</scope></dependency>
     <dependency><groupId>org.junit.jupiter</groupId><artifactId>junit-jupiter</artifactId><scope>test</scope></dependency>
+    <!-- Each scanner control supplies exactly one library, outside the Spring runtime graph. -->
+    <dependency><groupId>io.sentry</groupId><artifactId>sentry</artifactId><version>8.16.0</version><scope>test</scope></dependency>
+    <dependency><groupId>com.tngtech.archunit</groupId><artifactId>archunit</artifactId><version>1.4.2</version><scope>test</scope></dependency>
   </dependencies>
   <build><plugins>
     <plugin>

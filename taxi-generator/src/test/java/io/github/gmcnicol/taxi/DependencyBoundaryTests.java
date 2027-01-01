@@ -34,10 +34,11 @@ class DependencyBoundaryTests {
             """;
 
     @Test void incompleteGraphsIdentifyTheLimitAndNeverPass() throws Exception {
-        Path api = jar("Root", "package other; public class Root {}");
-        Path worker = compile(WORKER.formatted("new other.Root();"), api);
+        String root = "package other; public class Root { public void apply() {} }";
+        Path api = jar("Root", root);
+        Path worker = compile(WORKER.formatted("new other.Root().apply();"), api);
         for (boolean large : List.of(false, true)) {
-            var source = new StringBuilder("package other; public class Root {}\n");
+            var source = new StringBuilder(root);
             String field = large ? "static final String TEXT = \"" + "x".repeat(50_000) + "\";" : "";
             for (int i = 0; i < (large ? 40 : 512); i++) {
                 source.append("class Leaf").append(i).append(" extends Root {").append(field).append("}\n");
@@ -46,7 +47,7 @@ class DependencyBoundaryTests {
             assertTrue(message.contains("SK006: " + MODULE) && message.contains(large
                     ? "aggregate byte budget 2000000" : "dependency class budget 512"), message);
         }
-        Path heavy = jar("Root", "package other; public class Root { int n; void apply() {"
+        Path heavy = jar("Root", "package other; public class Root { int n; public void apply() {"
                 + "n++;".repeat(1000) + "} }");
         String method = failure(worker, Map.of(heavy, MODULE));
         assertTrue(method.contains("method instruction limit 4096") && method.contains("other/Root.apply"), method);
@@ -57,6 +58,57 @@ class DependencyBoundaryTests {
             jar.write(new byte[]{1, 2, 3});
         }
         assertTrue(failure(worker, Map.of(copy, MODULE)).contains("unreadable class other/Root"));
+    }
+
+    @Test void retainsInitializersAndExactCallbackEdgesButNotDormantOverloads() throws Exception {
+        String source = """
+                package other;
+                public class Helper {
+                    static { %s }
+                    public static String format(String text) { %s return text.strip(); }
+                    public String label(String text) { return text.strip(); }
+                    public void label(int ignored) { int n = 0; %3$s }
+                    public static void format(int ignored) { int n = 0; %3$s }
+                    private static void write() {
+                        try { java.sql.Statement s = null; s.executeUpdate("insert into history values (1)"); }
+                        catch (java.sql.SQLException e) { throw new RuntimeException(e); }
+                    }
+                }
+                """;
+        String heavy = "n++;".repeat(4200);
+        Path clean = jar("Helper", source.formatted("", "", heavy));
+        Path worker = compile(WORKER.formatted("other.Helper.format(\"ok\"); new other.Helper().label(\"ok\");"), clean);
+        verify(worker, Map.of(clean, MODULE));
+        for (String edge : List.of("write();", "Runnable later = Helper::write; later.run();")) {
+            Path changed = jar("Helper", source.formatted("", edge, heavy));
+            String message = failure(worker, Map.of(changed, MODULE));
+            assertTrue(message.contains("SK002: other.Helper.write") && message.contains("writes history"), message);
+        }
+        Path initializer = jar("Helper", source.formatted("write();", "", heavy));
+        assertTrue(failure(worker, Map.of(initializer, MODULE)).contains("SK002: other.Helper.write"));
+    }
+
+    @Test void escapedObjectsRetainIndirectCallbacksEvenWithoutALocalInvocation() throws Exception {
+        String source = """
+                package other;
+                public class Helper {
+                    public static Object make() { return %s; }
+                    static class Parent { Object expose() { return this; } }
+                    static class Hidden extends Parent implements Runnable {
+                        public void run() {
+                            try { java.sql.Statement s = null; s.executeUpdate("delete from history"); }
+                            catch (java.sql.SQLException e) { throw new RuntimeException(e); }
+                        }
+                    }
+                }
+                """;
+        for (String value : List.of("new Hidden()", "new Hidden().expose()",
+                "(java.util.function.Supplier<Hidden>) Hidden::new")) {
+            Path helper = jar("Helper", source.formatted(value));
+            Path worker = compile("class Worker { Object escape() { return other.Helper.make(); } }", helper);
+            String message = failure(worker, Map.of(helper, MODULE));
+            assertTrue(message.contains("SK002: other.Helper$Hidden.run"), message);
+        }
     }
 
     @Test void unrelatedJarAndItsMethodReferencesArePartOfTheSameOperationGraph() throws Exception {
