@@ -19,6 +19,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import xml.etree.ElementTree as ET
 from zipfile import BadZipFile, ZipFile
 
@@ -310,8 +311,6 @@ def check_result(target, evidence, log, code, flag, rule, write, identities):
     if rule:
         require(re.search(rf'^diagnostic=.*{rule}\b', result, re.M) and f'{rule}:' in log,
                 f'Expected {rule} in both report and Maven diagnostics')
-    if evidence.name == 'mismatched-hash':
-        require(f'SK008: cannot match {CONTRACT}:' in log, 'Expected a test library identity failure')
     if not rule:
         require('origin=pinned' in result.splitlines() and all(
             f'{k}={v}' in result.splitlines() for k, v in identities.items()), 'Wrong producer identities')
@@ -377,9 +376,11 @@ def package_listener(work, repository):
     return classes
 
 
-def regression(work, output, version, identities, reactor, library):
+def regression(work, output, version, identities, reactor, library, shard=None):
     import conformance_fixtures as fixtures
-    from conformance_cases import CASES, PACKAGE_CONTROLS, REQUIRED_DETAILS, review_environment
+    from conformance_cases import (CASES, PIN_PROBES, PROBE_CONTROLS, REQUIRED_DETAILS, SHARDS,
+                                   check_inventories, review_environment)
+    selected = SHARDS[shard] if shard else CASES
 
     base = work / 'ledgerling'
     pipeline = work / 'pipeline'
@@ -388,10 +389,12 @@ def regression(work, output, version, identities, reactor, library):
     settings = work / 'settings.xml'
     settings.write_text('<settings/>\n')
     repository = work / 'local-repository'
-    listener = package_listener(work, repository)
+    listener = package_listener(work, repository) if set(selected) & PROBE_CONTROLS.keys() else None
     results = {}
 
     def run(name):
+        if name not in selected:
+            return
         status, rule, count = CASES[name]
         details = REQUIRED_DETAILS.get(name, ())
         print(f'{name}: expecting {rule or status}', flush=True)
@@ -420,9 +423,8 @@ def regression(work, output, version, identities, reactor, library):
             fixtures.evidence_diff(source, app, evidence / 'fixture.patch')
         shutil.copyfile(app / 'pom.xml', evidence / 'pom.xml')
         expected = identities.copy()
-        wrong = {'mismatched-hash': CONTRACT, 'wrong-generator': PLUGIN, 'wrong-runtime': RUNTIME}.get(variant)
-        if wrong:
-            expected[wrong] = '0' * 64
+        if name == 'mismatched-hash-false':
+            expected[CONTRACT] = '0' * 64
         pins = evidence / 'identities.properties'
         pins.write_text(''.join(f'{k}={v}\n' for k, v in expected.items()))
         command = [str(ROOT / 'mvnw'), '-B', '-ntp', '-o', '-s', str(settings), '-f',
@@ -437,7 +439,15 @@ def regression(work, output, version, identities, reactor, library):
             command.append('-DskipTests')
         command.append('verify')
         env = dict(os.environ, MAVEN_BASEDIR=str(app), MAVEN_SKIP_RC='true', MAVEN_ARGS='')
-        probes = [probe for probe, control in PACKAGE_CONTROLS.items() if control == name]
+        probes = [probe for probe, control in PROBE_CONTROLS.items() if control == name]
+        for probe in probes:
+            if probe in PIN_PROBES:
+                directory_proof = output / probe
+                directory_proof.mkdir()
+                artifact = PIN_PROBES[probe]
+                changed = {**identities, artifact: '0' * 64}
+                (directory_proof / 'identities.properties').write_text(''.join(f'{k}={v}\n' for k, v in changed.items()))
+                (directory_proof / 'probe.json').write_text(json.dumps({'case': probe, 'pins': changed}))
         if probes:
             command.append(f'-Dmaven.ext.class.path={listener}')
             env.update(PACKAGE_PROBES=','.join(probes), PROBE_OUTPUT=str(output),
@@ -450,6 +460,7 @@ def regression(work, output, version, identities, reactor, library):
                 profile.write('# changed after review\n')
             env['KERNEL_CONFORMANCE_REVIEW'] = str(modified)
         log_file = evidence / 'maven.log'
+        start = time.monotonic()
         with log_file.open('w') as stream:
             print(shlex.join(command), file=stream, flush=True)
             code = subprocess.run(command, cwd=app, env=env, stdout=stream, stderr=subprocess.STDOUT).returncode
@@ -518,51 +529,48 @@ def regression(work, output, version, identities, reactor, library):
             storage = GROUP + '.ledgerling.StorageLifecycleTests'
             if name == 'baseline':
                 require(storage in suites, 'Missing opt-in storage tests')
-                baseline.update(suites)
-            wanted = baseline.copy()
-            if remodelled:
-                wanted = {k: sorted(n.replace('Filing', 'Project') for n in methods) for k, methods in baseline.items()}
-                wanted[WORKFLOW] = sorted(wanted[WORKFLOW] + [PROJECT_TEST])
-            if flag != 'true':
-                del wanted[storage]
-            require(suites == wanted, f'{name}: passing test cases differ from expected baseline')
             (evidence / 'tests.txt').write_text(''.join(f'{k}: {len(v)}\n' for k, v in sorted(suites.items())))
         require(len(names) == len(set(names)) == count, f'{name}: expected {count} distinct passing tests, got {len(names)}')
         (evidence / 'cases.txt').write_text(''.join(n + '\n' for n in names))
         results[name] = dict(status=status, rule=rule, tests=len(names), exit=code, detail=detail, run=run_id, report=report_hash)
-        print(f'{name}: OK (Maven {code}, {len(names)} passing tests)', flush=True)
+        print(f'{name}: OK (Maven {code}, {len(names)} passing tests, {time.monotonic() - start:.1f}s)', flush=True)
         if name == 'presentation':
             run('stale')
-        elif name != 'baseline':
+        elif name == 'baseline':
+            run('incremental-disabled')
+        else:
             shutil.rmtree(directory)
 
-    baseline = {}
     # Before any opted-in run the acceptance library is physically absent, even from the local cache.
     run('adoption')
     library.rename(repository / GROUP_PATH / CONTRACT)
-    run('baseline')
     with ThreadPoolExecutor(max_workers=3) as pool:
-        incremental = pool.submit(run, 'incremental-disabled')
-        crm = pool.submit(run, 'crm')
+        # Start independent work while the remodelled control prepares the projector comparisons.
+        first = ('baseline', 'crm') if 'baseline' in selected else ('project-omitted', 'history-false')
+        jobs = [pool.submit(run, name) for name in first if name in selected]
         run('remodelled')
+        scheduled = {'adoption', 'incremental-disabled', 'remodelled', 'stale', *first,
+                     'dependency-positive', 'dependency-project', 'dependency-history', *PROBE_CONTROLS}
         external = pool.submit(run, 'dependency-positive')
-        scheduled = {'adoption', 'baseline', 'incremental-disabled', 'crm', 'remodelled', 'stale',
-                     'dependency-positive', 'dependency-project', 'dependency-history', *PACKAGE_CONTROLS}
-        jobs = [pool.submit(run, name) for name in CASES if name not in scheduled]
+        jobs.extend(pool.submit(run, name) for name in CASES if name in selected and name not in scheduled)
         try:
             external.result()
-            jobs.extend(pool.submit(run, name) for name in ('dependency-project', 'dependency-history'))
-            for job in as_completed([incremental, crm, *jobs]):
+            jobs.extend(pool.submit(run, name) for name in ('dependency-project', 'dependency-history') if name in selected)
+            for job in as_completed(jobs):
                 job.result()
         finally:
             for job in jobs:
                 job.cancel()
+    require(results.keys() == set(selected), 'Incomplete consumer partition')
+    if not shard:
+        check_inventories(output)
     return results
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--repository', type=Path, required=True, help='populated third-party Maven cache (read only)')
+    parser.add_argument('--shard')
     parser.add_argument('--invoker-repository', type=Path, help='same-build standalone third-party dependencies')
     parser.add_argument('--stage', type=Path, help='verified immutable release directory instead of checkout outputs')
     parser.add_argument('--invocation', type=uuid.UUID, help='fresh qualification runner ID')
@@ -596,7 +604,7 @@ def main():
         identities = stage(repository, version, output, args.stage)
         library = work / 'test-library'
         (repository / GROUP_PATH / CONTRACT).rename(library)
-        results = regression(work, output, version, identities, reactor, library)
+        results = regression(work, output, version, identities, reactor, library, args.shard)
         if args.stage:
             require(release.verify(ROOT, args.stage.resolve()) == record, 'Stage changed during qualification')
             for line in (output / 'SHA256SUMS').read_text().splitlines():

@@ -6,13 +6,14 @@ import os
 from pathlib import Path
 import uuid
 
-from conformance_cases import CASES, PACKAGE_CONTROLS, REQUIRED_DETAILS, review
+from conformance_cases import CASES, PIN_PROBES, PROBE_CONTROLS, REQUIRED_DETAILS, SHARDS, review
 from evidence_double import proofs
 
 parser = argparse.ArgumentParser()
 for option in ('--repository', '--stage', '--output'):
     parser.add_argument(option, required=True, type=Path)
 parser.add_argument('--invocation', required=True)
+parser.add_argument('--shard')
 args = parser.parse_args()
 scenario = os.environ['SCENARIO']
 print('raw consumer output')
@@ -23,6 +24,8 @@ version = record['version']
 rules = 'SK001-SK009/' + version
 cases = {}
 for name, (status, rule, tests) in CASES.items():
+    if args.shard and name not in SHARDS[args.shard]:
+        continue
     directory = args.output / name
     directory.mkdir()
     code = int(bool(rule))
@@ -34,7 +37,7 @@ for name, (status, rule, tests) in CASES.items():
         (directory / 'maven.log').write_text('password=never-retain-this\n' + message)
         (directory / 'exit-code').write_text('0' if scenario == 'unexpected-pass' else '1')
         raise SystemExit('raw consumer output never-retain-this')
-    control = PACKAGE_CONTROLS.get(name)
+    control = PROBE_CONTROLS.get(name)
     if control:
         code = None
         original = sha256(control.encode()).hexdigest()
@@ -46,7 +49,17 @@ for name, (status, rule, tests) in CASES.items():
         (directory / 'probe.json').write_text(json.dumps(dict(case=name, original=original, mutation=mutation)))
     else:
         (directory / 'exit-code').write_text(str(code) + '\n')
-        (directory / 'cases.txt').write_text(''.join(f'Test.method{i}\n' for i in range(tests)))
+        inventory = [f'Test.method{i}' for i in range(tests)]
+        if name not in ('adoption', 'crm') and tests >= 128:
+            inventory = inventory[:128]
+            if status != 'disabled':
+                inventory.extend(f'io.github.gmcnicol.ledgerling.StorageLifecycleTests.check{i}' for i in range(7))
+            if tests in (129, 136):
+                inventory.append('io.github.gmcnicol.ledgerling.TypedWorkflowTests.approvesProjectAndStartsDeliveryWithSharedHistory')
+            inventory = inventory[:tests]
+            if name == 'logging' and scenario == 'changed-test-name':
+                inventory[0] = 'Test.substituted'
+        (directory / 'cases.txt').write_text(''.join(n + '\n' for n in inventory))
     run = report = ''
     if status in ('pass', 'fail'):
         run = cases[control]['run'] if control and scenario != 'wrong-probe-run' else str(uuid.uuid4())
@@ -59,6 +72,14 @@ for name, (status, rule, tests) in CASES.items():
                   'module': f'io.github.gmcnicol:{module}:jar:{version}'}
         for artifact in ('saas-kernel-taxi-generator', 'saas-kernel', 'saas-kernel-acceptance-contract'):
             fields[artifact] = record['files'][f'{artifact}-{version}.jar']
+        if name in PIN_PROBES:
+            artifact = PIN_PROBES[name]
+            pins = {key: fields[key] for key in ('saas-kernel-taxi-generator', 'saas-kernel', 'saas-kernel-acceptance-contract')}
+            pins[artifact] = '0' * 64
+            detail = f'SK008: cannot match {artifact}:{version} expected={pins[artifact]} actual={fields[artifact]};'
+            if scenario == 'bad-pin':
+                pins[artifact] = fields[artifact]
+            (directory / 'probe.json').write_text(json.dumps(dict(case=name, pins=pins)))
         folder, pin = review(name)
         identity = dict(line.split('=', 1) for line in (folder / 'approval.properties').read_text().splitlines())
         fields.update({'profile.' + k: v for k, v in identity.items()})

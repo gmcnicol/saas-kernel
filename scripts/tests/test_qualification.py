@@ -1,9 +1,12 @@
 """Release qualification is separate from the reviewed payload and precedes publication."""
 import json
+import shutil
 import subprocess
+import sys
 import tempfile
 import textwrap
 import unittest
+import uuid
 
 from test_promotion import PromotionFixture, ROOT, release
 
@@ -63,7 +66,7 @@ class QualificationTests(PromotionFixture):
         for scenario in ('nonzero', 'failure', 'skipped', 'generic', 'wrong-exit', 'count-only', 'stale',
                          'partial-operation', 'wrong-scope', 'wrong-event-order', 'missing-exact', 'missing-checkpoint',
                          'wrong-history', 'short-proof', 'wrong-launcher', 'missing-isolation',
-                         'wrong-control', 'wrong-probe-run', 'wrong-original', 'duplicate-mutation', 'fake-probe-exit',
+                         'bad-pin', 'changed-test-name', 'wrong-control', 'wrong-probe-run', 'wrong-original', 'duplicate-mutation', 'fake-probe-exit',
                          'wrong-profile', 'wrong-module', 'wrong-jar', 'wrong-invocation', 'wrong-receipt', 'reused-run', 'changed-stage'):
             with self.subTest(scenario=scenario):
                 self.qualify(scenario)
@@ -78,13 +81,56 @@ class QualificationTests(PromotionFixture):
         cases = json.loads((self.evidence / 'results.json').read_text())['cases']
         probes = {name for name, case in cases.items() if 'control' in case}
         self.assertEqual(probes, {'package-' + kind for kind in (
-            'non-entry', 'other-main', 'changed', 'removed', 'added', 'renamed', 'duplicate', 'policy', 'index', 'resource')})
+            'non-entry', 'other-main', 'changed', 'removed', 'added', 'renamed', 'duplicate', 'policy', 'index', 'resource')}
+                         | {'mismatched-hash', 'wrong-runtime', 'wrong-generator'})
         for name in probes:
             case = cases[name]
             control = 'package-second-main' if name == 'package-other-main' else 'baseline'
             self.assertEqual((case['control'], case['run'], case['exit'], case['tests']),
                              (control, cases[control]['run'], None, 0))
             self.assertEqual({p.name for p in (self.evidence / name).iterdir()}, {'probe.json', 'result.properties'})
+
+    def test_shards_are_disjoint_and_only_a_complete_same_attempt_can_qualify(self):
+        self.candidate('0.4.1')
+        parts = self.base / 'parts'
+        parts.mkdir()
+        run = str(uuid.uuid4())
+        env = dict(self.environment, GITHUB_SHA=self.build_sha, GITHUB_RUN_ID='123', GITHUB_RUN_ATTEMPT='1',
+                   GITHUB_EVENT_NAME='pull_request', PR_HEAD_SHA=self.metadata['pulls'][0]['head']['sha'], SCENARIO='')
+        self.run_git('checkout', '--detach', self.build_sha)
+        def invoke(output, *args, ok=True, **overrides):
+            result = subprocess.run([sys.executable, 'scripts/qualification.py', '--stage', str(self.directory),
+                                     '--output', str(output), '--invocation', run, *args], cwd=self.root,
+                                    env={**env, **overrides}, capture_output=True, text=True)
+            self.assertEqual(result.returncode == 0, ok, result.stdout + result.stderr)
+            self.assertEqual(output.exists(), ok)
+        try:
+            names = set()
+            for shard in ('controls', 'projects', 'workflows', 'operations', 'disclosure'):
+                path = parts / shard
+                invoke(path, '--repository', str(self.base), '--shard', shard)
+                self.assertFalse((path / 'qualification.json').exists())
+                self.assertFalse(list(path.rglob('*.log')))
+                selected = set(json.loads((path / 'results.json').read_text())['cases'])
+                self.assertFalse(names.intersection(selected))
+                names.update(selected)
+            self.assertEqual(len(names), 65)
+            merge = ('--combine', str(parts))
+            invoke(self.base / 'wrong-attempt', *merge, ok=False, GITHUB_RUN_ATTEMPT='2')
+            invoke(self.base / 'mixed', *merge, '--invocation', str(uuid.uuid4()), ok=False)
+            shutil.copytree(parts / 'controls', parts / 'duplicate')
+            invoke(self.base / 'extra', *merge, ok=False)
+            shutil.rmtree(parts / 'duplicate')
+            final = self.base / 'combined'
+            invoke(final, *merge)
+            self.assertEqual(set(json.loads((final / 'results.json').read_text())['cases']), names)
+            self.assertTrue((final / 'qualification.json').is_file())
+            (parts / 'controls/baseline/cases.txt').write_text('stale')
+            invoke(self.base / 'stale', *merge, ok=False)
+            shutil.rmtree(parts / 'controls')
+            invoke(self.base / 'missing', *merge, ok=False)
+        finally:
+            self.run_git('checkout', '--detach', self.main_sha)
 
     def test_only_original_exact_qualification_allows_retry_on_fresh_runner(self):
         self.candidate('0.4.1')
@@ -134,6 +180,22 @@ class QualificationTests(PromotionFixture):
 
 
 class QualificationWorkflowTests(unittest.TestCase):
+    def test_required_job_refuses_missing_shards_before_issuing_a_receipt(self):
+        build = (ROOT / '.github/workflows/build.yml').read_text()
+        self.assertIn('needs: [producer, consumers]', build)
+        self.assertIn('fail-on-cache-miss: true', build)
+        self.assertIn('shard: [controls, projects, workflows, operations, disclosure]', build)
+        gate = build.split('Require successful production and every applicable partition', 1)[1]
+        script = textwrap.dedent(gate.split('        run: |\n', 1)[1].split('      - uses:', 1)[0])
+        for producer, consumers, release, expected in (
+                ('success', 'success', 'true', True), ('success', 'skipped', 'false', True),
+                ('failure', 'skipped', '', False), ('success', 'skipped', 'true', False),
+                ('success', 'failure', 'true', False), ('success', 'cancelled', 'true', False)):
+            result = subprocess.run(['bash', '-eu', '-c', script],
+                                    env=dict(PRODUCER=producer, CONSUMERS=consumers, RELEASE=release))
+            self.assertEqual(result.returncode == 0, expected)
+        self.assertLess(gate.index('--combine'), gate.index('name: kernel-qualification-'))
+
     def test_failure_stops_before_upload_tag_sign_deploy_and_release(self):
         build = (ROOT / '.github/workflows/build.yml').read_text()
         publish = (ROOT / '.github/workflows/release.yml').read_text()

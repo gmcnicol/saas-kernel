@@ -74,10 +74,10 @@ CASES = {
     'missing-goal': ('rejected', 'SK009', 0),
     'skipped': ('fail', 'SK009', 0),
     'stale': ('fail', 'SK009', 0),
-    'mismatched-hash': ('fail', 'SK008', ENABLED),
+    'mismatched-hash': ('fail', 'SK008', 0),
     'mismatched-hash-false': ('disabled', '', ORDINARY),
-    'wrong-runtime': ('fail', 'SK008', ENABLED),
-    'wrong-generator': ('fail', 'SK008', ENABLED),
+    'wrong-runtime': ('fail', 'SK008', 0),
+    'wrong-generator': ('fail', 'SK008', 0),
     'dependency-positive': ('pass', '', ENABLED + 1),
     'direct-projector': ('fail', 'SK001', ENABLED),
     'eligibility': ('fail', 'SK004', ENABLED),
@@ -143,3 +143,42 @@ for name, target in (
     CASES['package-' + name] = ('fail', 'SK008', 0)
     REQUIRED_DETAILS['package-' + name] = (target,)
     PACKAGE_CONTROLS['package-' + name] = 'baseline'
+
+PIN_PROBES = {'mismatched-hash': 'saas-kernel-acceptance-contract', 'wrong-runtime': 'saas-kernel',
+              'wrong-generator': 'saas-kernel-taxi-generator'}
+PROBE_CONTROLS = {**PACKAGE_CONTROLS, **dict.fromkeys(PIN_PROBES, 'baseline')}
+
+# Keep incremental reruns, packaging controls and projector comparisons in their original workspaces.
+SHARDS = {
+    'controls': {'adoption', 'baseline', 'incremental-disabled', 'package-second-main', 'presentation',
+                 'stale', 'skipped', 'crm', 'mismatched-hash-false', 'missing-goal', *PROBE_CONTROLS},
+    'projects': {'remodelled', 'dependency-positive', 'project', 'history', 'dependency-project',
+                 'dependency-history', 'project-omitted', 'history-false', 'dependency-project-omitted'},
+    'workflows': {'profile-upgrade', 'greenfield', 'multi-workflow', 'history-tamper', 'multi-unproved',
+                  'multi-cross-scope', 'migration-tamper', 'second-owner', 'profile-before-parcel', 'profile-missing',
+                  'profile-unapproved', 'profile-modified', 'profile-wrong-application', 'profile-obsolete'},
+    'operations': {'direct-projector', 'eligibility', 'unresolved', 'extra-route', 'extra-proven',
+                   'denial-body', 'denial-header', 'wrong-transition'},
+    'disclosure': {'logging', 'logging-false', 'logging-omitted', 'second-output', 'second-output-false',
+                   'second-output-omitted', 'project-false', 'history-omitted', 'dependency-project-false',
+                   'dependency-history-omitted', 'dependency-history-false'},
+}
+
+
+def check_inventories(directory):
+    """Compare across runners only after every case has supplied its own fresh test results."""
+    def names(case):
+        return (directory / case / 'cases.txt').read_text().splitlines()
+
+    baseline = names('baseline')
+    for name, (status, _, tests) in CASES.items():
+        if not tests or name in ('adoption', 'crm') or status == 'rejected':
+            continue
+        wanted = baseline
+        if name.startswith(('project', 'history', 'dependency-')) or name == 'remodelled':
+            wanted = [n.replace('Filing', 'Project') for n in baseline]
+            wanted.append('io.github.gmcnicol.ledgerling.TypedWorkflowTests.approvesProjectAndStartsDeliveryWithSharedHistory')
+        if status == 'disabled':
+            wanted = [n for n in wanted if not n.startswith('io.github.gmcnicol.ledgerling.StorageLifecycleTests.')]
+        if sorted(names(name)) != sorted(wanted):
+            raise ValueError(f'{name}: passing test cases differ from expected baseline')
