@@ -16,6 +16,8 @@ final class DependencyBoundary {
     private static final int MAX_BYTES = 2_000_000;
     private static final int MAX_CLASSES = 512;
     private static final int MAX_EDGES = 150_000;
+    private static final String DECODER = SPRING + "security/oauth2/jwt/NimbusJwtDecoder";
+    private static final String BUILDER = DECODER + "$JwkSetUriJwtDecoderBuilder";
     private static final java.util.regex.Pattern DECLARED_TYPE = java.util.regex.Pattern.compile("L([^;<]+)");
     private static final Set<String> COMPONENTS = Set.of("L" + SPRING + "context/annotation/Configuration;",
             "L" + SPRING + "context/annotation/Import;", "L" + SPRING + "stereotype/Component;",
@@ -27,6 +29,10 @@ final class DependencyBoundary {
     private final Map<Path, String> artifacts;
     private final Map<String, Path> sources = new HashMap<>();
     private final Set<String> ambiguous = new HashSet<>();
+    private final Set<String> missingDecoderDependencies = new HashSet<>(FrameworkApi.DECODER_DEPENDENCIES);
+    private final Set<Path> decoderJars = new HashSet<>();
+    private final Set<AbstractInsnNode> decoderCalls = new HashSet<>();
+    private boolean decoderShadow;
     private final Set<Path> frameworks = new HashSet<>();
     private final Map<Path, Set<String>> deferred = new HashMap<>();
     private final Map<String, List<String>> subtypes = new HashMap<>();
@@ -66,6 +72,10 @@ final class DependencyBoundary {
             String location = "archive index";
             try (var jar = open(path)) {
                 String digest = PackageCheck.sha256(path);
+                if (FrameworkApi.DECODER_DEPENDENCIES.contains(digest)) {
+                    decoderJars.add(path);
+                    missingDecoderDependencies.remove(digest);
+                }
                 var optional = FrameworkApi.OPTIONAL_ROOTS.get(digest);
                 if (optional != null) deferred.put(path, optional);
                 boolean framework = FrameworkApi.IMPLEMENTATIONS.contains(digest);
@@ -85,7 +95,11 @@ final class DependencyBoundary {
                         return;
                     }
                     String owner = file.substring(0, file.length() - 6);
-                    if (sources.putIfAbsent(owner, path) != null || inventory.classes.containsKey(owner)) ambiguous.add(owner);
+                    Path previous = sources.putIfAbsent(owner, path);
+                    if (previous != null || inventory.classes.containsKey(owner)) {
+                        ambiguous.add(owner);
+                        if (decoderJars.contains(path) || decoderJars.contains(previous)) decoderShadow = true;
+                    }
                     if (generated.contains(file)) {
                         inventory.violations.add("SK006: " + artifacts.get(path) + " shadows generated class " + owner
                                 + "; retain only the current generated binding");
@@ -240,6 +254,11 @@ final class DependencyBoundary {
             var inputs = flow.operands.get(node);
             if (inputs != null) escapes(caller, method, node, inputs);
             if (node instanceof MethodInsnNode invoke) {
+                if (decoderCalls.contains(invoke)) continue;
+                if (invoke.owner.equals(DECODER) && invoke.name.equals("withJwkSetUri")) {
+                    if (!stockDecoder(caller, invoke, flow)) return false;
+                    continue;
+                }
                 boolean virtual = invoke.getOpcode() == INVOKEVIRTUAL || invoke.getOpcode() == INVOKEINTERFACE;
                 // Stored delegates have no fixed receiver. Refuse at the call, before exploring speculative overrides.
                 if (virtual && inventory.dependencies.containsKey(caller.owner())
@@ -297,7 +316,34 @@ final class DependencyBoundary {
         }
     }
 
+    private boolean stockDecoder(Method caller, MethodInsnNode factory, BytecodeFlow flow) {
+        // Only a fresh, unaliased builder has the three callbacks bound by the String constructor.
+        var next = factory.getNext();
+        while (next != null && next.getOpcode() < 0) next = next.getNext();
+        if (factory.getOpcode() != INVOKESTATIC || factory.itf || !factory.desc.equals("(Ljava/lang/String;)L" + BUILDER + ";")
+                || !(next instanceof MethodInsnNode build) || build.itf || build.getOpcode() != INVOKEVIRTUAL
+                || !build.owner.equals(BUILDER) || !build.name.equals("build") || !build.desc.equals("()L" + DECODER + ";")
+                || !List.of(Set.of(factory)).equals(flow.operands.get(build))) {
+            return unboundDecoder(caller);
+        }
+        if (decoderShadow || !missingDecoderDependencies.isEmpty()) {
+            inventory.violations.add("SK006: " + caller.display()
+                    + " requires complete, unshadowed reviewed decoder dependencies; check the Spring Security JOSE runtime graph");
+            return false;
+        }
+        decoderCalls.add(factory);
+        decoderCalls.add(build);
+        return true;
+    }
+
+    private boolean unboundDecoder(Method caller) {
+        inventory.violations.add("SK006: " + caller.display()
+                + " requires the stock decoder builder NimbusJwtDecoder.withJwkSetUri(uri).build() with no intervening operations");
+        return false;
+    }
+
     private boolean invoke(Method caller, String owner, String name, String desc, boolean virtual) {
+        if (owner.equals(BUILDER) || owner.equals(DECODER) && name.equals("withJwkSetUri")) return unboundDecoder(caller);
         if (owner.equals("io/sentry/Sentry") && name.startsWith("capture")) {
             inventory.violations.add("SK003: " + caller.display() + " calls " + owner.replace('/', '.') + "." + name
                     + " external telemetry destination; use a reviewed disclosure boundary");
@@ -393,6 +439,7 @@ final class DependencyBoundary {
     }
 
     void check(Call call, Set<String> generated) {
+        if (decoderCalls.contains(call.instruction())) return;
         String owner = call.target().owner();
         if (inventory.classes.containsKey(owner) || generated.contains(owner + ".class") || owner.startsWith("[")) return;
         Path source = sources.get(owner);
