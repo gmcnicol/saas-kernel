@@ -342,7 +342,7 @@ public class EvaluationAutoConfiguration {
 
     private static String kernelVersion() {
         String version = EvaluationAutoConfiguration.class.getPackage().getImplementationVersion();
-        return version == null ? "0.4.6" : version;
+        return version == null ? "0.4.7" : version;
     }
 
     private static Properties load(ResourceLoader resources, String path) {

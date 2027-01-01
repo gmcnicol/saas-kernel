@@ -14,7 +14,7 @@ import admit_application as launcher
 from evidence_double import proofs
 from release import CONTRACT, GENERATOR, RUNTIME, ReleaseError, digest, properties
 
-MODULE = 'io.github.gmcnicol:ledgerling:jar:0.4.6'
+MODULE = 'io.github.gmcnicol:ledgerling:jar:0.4.7'
 
 
 def synthetic_control(base, producers, profile='filing/1.0'):
@@ -78,7 +78,7 @@ class AdmissionTests(unittest.TestCase):
         fields.update(self.override)
         target = self.app / 'target'
         (target / 'kernel-conformance').mkdir(parents=True)
-        (target / 'ledgerling-0.4.6.jar').write_bytes(b'jar')
+        (target / 'ledgerling-0.4.7.jar').write_bytes(b'jar')
         (target / 'kernel-conformance/result.properties').write_text(''.join(f'{k}={v}\n' for k, v in fields.items()))
         if self.withdraw:
             (self.base / 'active').unlink()
