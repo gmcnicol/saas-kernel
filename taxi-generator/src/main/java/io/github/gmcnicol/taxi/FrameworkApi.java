@@ -2,6 +2,7 @@ package io.github.gmcnicol.taxi;
 
 import static io.github.gmcnicol.taxi.OperationInventory.*;
 
+import java.util.Map;
 import java.util.Set;
 import java.util.regex.Pattern;
 
@@ -105,6 +106,33 @@ final class FrameworkApi {
             "9515099502f25beae577ccb1dc59cb52e98ad728679d5a403c63b6f735a7085a", // spring-web-7.0.12.jar
             "1dbd085b0107fcecfd03ca2328d42683ddc1111627748ea819594a8c9eeef369", // spring-webmvc-7.0.12.jar
             "0743278a16033d44e83f70dd26f5a7cfad2d8d7f6068c76cfc3201c89a1323a9"); // tomcat-embed-core-11.0.30.jar
+
+    // These optional beans are not automatic roots. No calls are approved, even in the exact JARs.
+    // See docs/framework-qualification.md for the activation and effect review.
+    static final Map<String, Set<String>> OPTIONAL_ROOTS = Map.of(
+            "e382a714b5c191df94eb9b9ecaf38725ba520e8b60ff85c3b0f68a47eb83aba9", Set.of( // spring-messaging 7.0.12
+                    SPRING + "messaging/core/CachingDestinationResolverProxy",
+                    SPRING + "messaging/handler/annotation/support/DefaultMessageHandlerMethodFactory",
+                    SPRING + "messaging/handler/invocation/AbstractMethodMessageHandler",
+                    SPRING + "messaging/handler/invocation/reactive/AbstractMethodMessageHandler",
+                    SPRING + "messaging/simp/config/AbstractMessageBrokerConfiguration",
+                    SPRING + "messaging/simp/user/UserRegistryMessageHandler"),
+            "3c04b28337409e2ee27ddf5e7d4cff8818ae5f8f493bf77b6ac92502050802e5", Set.of( // spring-context-support 7.0.12
+                    SPRING + "cache/jcache/JCacheManagerFactoryBean",
+                    SPRING + "cache/jcache/config/AbstractJCacheConfiguration",
+                    SPRING + "cache/jcache/config/ProxyJCacheConfiguration",
+                    SPRING + "cache/jcache/interceptor/DefaultJCacheOperationSource",
+                    SPRING + "cache/jcache/interceptor/JCacheAspectSupport",
+                    SPRING + "cache/transaction/TransactionAwareCacheManagerProxy",
+                    SPRING + "mail/javamail/ConfigurableMimeFileTypeMap",
+                    SPRING + "scheduling/quartz/CronTriggerFactoryBean",
+                    SPRING + "scheduling/quartz/JobDetailFactoryBean",
+                    SPRING + "scheduling/quartz/MethodInvokingJobDetailFactoryBean",
+                    SPRING + "scheduling/quartz/SchedulerAccessorBean",
+                    SPRING + "scheduling/quartz/SchedulerFactoryBean",
+                    SPRING + "scheduling/quartz/SimpleThreadPoolTaskExecutor",
+                    SPRING + "scheduling/quartz/SimpleTriggerFactoryBean",
+                    SPRING + "ui/freemarker/FreeMarkerConfigurationFactoryBean"));
 
     private static final Pattern PLATFORM_TYPES = Pattern.compile(
             "java/lang/(Object|Record|Enum|Iterable|Runnable|AutoCloseable|Comparable|String|StringBuilder|StringBuffer|"
