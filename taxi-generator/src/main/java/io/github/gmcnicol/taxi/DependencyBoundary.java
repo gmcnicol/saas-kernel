@@ -15,6 +15,7 @@ import org.objectweb.asm.tree.*;
 final class DependencyBoundary {
     private static final int MAX_BYTES = 2_000_000;
     private static final int MAX_CLASSES = 512;
+    private static final int MAX_EDGES = 150_000;
     private static final java.util.regex.Pattern DECLARED_TYPE = java.util.regex.Pattern.compile("L([^;<]+)");
     private static final Set<String> COMPONENTS = Set.of("L" + SPRING + "context/annotation/Configuration;",
             "L" + SPRING + "context/annotation/Import;", "L" + SPRING + "stereotype/Component;",
@@ -31,6 +32,25 @@ final class DependencyBoundary {
     private final Map<String, List<String>> subtypes = new HashMap<>();
     private final Deque<String> pending = new ArrayDeque<>();
     private final Map<String, Set<String>> annotated = new HashMap<>();
+    private final Deque<Edge> work = new ArrayDeque<>();
+    private final Set<Edge> seen = new HashSet<>();
+    private final Set<MethodNode> reached = new HashSet<>();
+
+    private enum Kind { ROOT, TYPE, VALUE, ESCAPED_RECEIVER, DIRECT, VIRTUAL }
+    private record Edge(String owner, Kind kind, String name, String desc) {
+        Edge(String owner, Kind kind) { this(owner, kind, "", ""); }
+
+        boolean selects(MethodNode method) {
+            if (method.name.equals("<clinit>") || kind == Kind.ROOT) return true;
+            // A constructed object can escape through an erased field, return or callback.
+            if (kind == Kind.VALUE || kind == Kind.ESCAPED_RECEIVER) {
+                return method.visibleAnnotations != null || (method.access & (ACC_STATIC | ACC_PRIVATE)) == 0
+                        && !method.name.equals("<init>");
+            }
+            if (method.name.equals("finalize") && method.desc.equals("()V")) return true;
+            return method.name.equals(name) && method.desc.equals(desc);
+        }
+    }
 
     DependencyBoundary(OperationInventory inventory, Map<Path, String> artifacts) {
         this.inventory = inventory;
@@ -111,10 +131,12 @@ final class DependencyBoundary {
         }
         pending.addAll(inventory.classes.keySet());
         int remaining = MAX_BYTES;
-        var seen = new HashSet<String>();
-        while (!pending.isEmpty()) {
-            String owner = pending.remove();
-            if (!seen.add(owner)) continue;
+        var indexed = new HashSet<String>();
+        while (!pending.isEmpty() || !work.isEmpty()) {
+            while (!pending.isEmpty()) enqueue(new Edge(pending.remove(), Kind.ROOT));
+            if (work.isEmpty() || !inventory.violations.isEmpty()) return;
+            var edge = work.remove();
+            String owner = edge.owner();
             if (ambiguous.contains(owner)) {
                 inventory.violations.add("SK006: " + artifacts.get(sources.get(owner)) + " ambiguous class " + owner
                         + "; retain one inspected definition");
@@ -141,14 +163,6 @@ final class DependencyBoundary {
                     remaining -= Math.toIntExact(size);
                     type = new ClassNode();
                     read(jar, owner).accept(type, ClassReader.SKIP_FRAMES);
-                    for (var method : type.methods) {
-                        int instructions = method.instructions.size();
-                        if (instructions > 4096 || (long) instructions * (method.maxLocals + method.maxStack) > 1_000_000) {
-                            String limit = instructions > 4096 ? "instruction limit 4096" : "frame budget 1000000";
-                            unsupported(path, "method " + limit + " exceeded at " + owner + "." + method.name + method.desc);
-                            return;
-                        }
-                    }
                     inventory.classes.put(owner, type);
                     inventory.dependencies.put(owner, artifacts.get(path));
                 } catch (IOException | RuntimeException failure) {
@@ -156,27 +170,141 @@ final class DependencyBoundary {
                     return;
                 }
             }
-            pending.addAll(subtypes.getOrDefault(owner, List.of()));
-            pending.addAll(type.interfaces);
-            if (type.superName != null) pending.add(type.superName);
-            annotations(type.visibleAnnotations);
-            if (!deferred.isEmpty()) {
-                for (var field : type.fields) optionalTypes(field.desc, field.signature);
+            if (indexed.add(owner)) {
+                annotations(type.visibleAnnotations);
+                if (!deferred.isEmpty()) {
+                    for (var field : type.fields) optionalTypes(field.desc, field.signature);
+                }
             }
-            for (var method : type.methods) {
-                if (!deferred.isEmpty()) optionalTypes(method.desc, method.signature);
-                annotations(method.visibleAnnotations);
-                for (var node : method.instructions) {
-                    if (node instanceof MethodInsnNode invoke) pending.add(invoke.owner);
-                    if (node instanceof FieldInsnNode field) pending.add(field.owner);
-                    if (node instanceof TypeInsnNode created) pending.add(created.desc);
-                    if (node instanceof LdcInsnNode constant) reference(constant.cst);
-                    if (node instanceof InvokeDynamicInsnNode lambda) {
-                        for (var arg : lambda.bsmArgs) reference(arg);
+            if (edge.kind() == Kind.ROOT || edge.kind() == Kind.VIRTUAL || edge.kind() == Kind.ESCAPED_RECEIVER) {
+                for (String child : subtypes.getOrDefault(owner, List.of())) {
+                    // Returning 'this' from an inherited method exposes reached receivers, not every sibling.
+                    if (edge.kind() != Kind.ESCAPED_RECEIVER || inventory.classes.containsKey(child)) {
+                        enqueue(new Edge(child, edge.kind(), edge.name(), edge.desc()));
                     }
                 }
             }
+            for (String parent : type.interfaces) parent(edge, parent);
+            if (type.superName != null) parent(edge, type.superName);
+            for (var method : type.methods) {
+                if (!edge.selects(method) || !reached.add(method)) continue;
+                if (inventory.dependencies.containsKey(owner)) {
+                    int instructions = method.instructions.size();
+                    if (instructions > 4096 || (long) instructions * (method.maxLocals + method.maxStack) > 1_000_000) {
+                        String limit = instructions > 4096 ? "instruction limit 4096" : "frame budget 1000000";
+                        unsupported(sources.get(owner), "method " + limit + " exceeded at " + owner + "." + method.name + method.desc);
+                        return;
+                    }
+                }
+                if (!deferred.isEmpty()) optionalTypes(method.desc, method.signature);
+                annotations(method.visibleAnnotations);
+                if (!follow(new Method(owner, method.name, method.desc), method)) return;
+            }
         }
+        for (String owner : inventory.dependencies.keySet()) {
+            inventory.classes.get(owner).methods.removeIf(method -> !reached.contains(method));
+        }
+    }
+
+    private void enqueue(Edge edge) {
+        Path source = sources.get(edge.owner());
+        if (source == null && !inventory.classes.containsKey(edge.owner())) return;
+        if (seen.size() >= MAX_EDGES && !seen.contains(edge)) {
+            inventory.violations.add("SK006: dependency dispatch edge budget " + MAX_EDGES + " exhausted");
+            return;
+        }
+        if (!seen.add(edge)) return;
+        // Resolve the escaping receiver before following speculative calls on its parent.
+        if (edge.kind() == Kind.ESCAPED_RECEIVER) work.addFirst(edge);
+        else work.addLast(edge);
+    }
+
+    private void parent(Edge edge, String parent) {
+        // A child can be reached after its parent has already exposed the receiver.
+        if (seen.contains(new Edge(parent, Kind.ESCAPED_RECEIVER))) {
+            enqueue(new Edge(edge.owner(), Kind.ESCAPED_RECEIVER));
+        }
+        // Resolve inherited targets upwards without reopening virtual dispatch on sibling classes.
+        switch (edge.kind()) {
+            case ROOT, VALUE, ESCAPED_RECEIVER -> enqueue(new Edge(parent, Kind.VALUE));
+            case TYPE -> enqueue(new Edge(parent, Kind.TYPE));
+            case DIRECT, VIRTUAL -> enqueue(edge.name().equals("<init>") ? new Edge(parent, Kind.TYPE)
+                    : new Edge(parent, Kind.DIRECT, edge.name(), edge.desc()));
+        }
+    }
+
+    private boolean follow(Method caller, MethodNode method) {
+        var flow = inventory.flow(caller, method);
+        if (flow == null) return false;
+        for (var node : method.instructions) {
+            var inputs = flow.operands.get(node);
+            if (inputs != null) escapes(caller, method, node, inputs);
+            if (node instanceof MethodInsnNode invoke) {
+                boolean virtual = invoke.getOpcode() == INVOKEVIRTUAL || invoke.getOpcode() == INVOKEINTERFACE;
+                // Stored delegates have no fixed receiver. Refuse at the call, before exploring speculative overrides.
+                if (virtual && inventory.dependencies.containsKey(caller.owner())
+                        && (invoke.owner.startsWith("java/util/function/") || invoke.owner.equals("java/lang/Runnable")
+                        || invoke.owner.equals("java/util/concurrent/Callable"))
+                        && inputs != null && inputs.getFirst().stream().anyMatch(FieldInsnNode.class::isInstance)) {
+                    inventory.violations.add("SK006: " + caller.display() + " [" + inventory.dependencies.get(caller.owner())
+                            + "] calls " + invoke.owner.replace('/', '.')
+                            + "." + invoke.name + " through an unresolved stored callback; bind an inspected implementation");
+                    return false;
+                }
+                if (!invoke(caller, invoke.owner, invoke.name, invoke.desc, virtual)) return false;
+            }
+            if (node instanceof FieldInsnNode field) enqueue(new Edge(field.owner, Kind.TYPE));
+            if (node instanceof TypeInsnNode type) {
+                enqueue(new Edge(type.desc, type.getOpcode() == CHECKCAST ? Kind.VALUE : Kind.TYPE));
+            }
+            if (node instanceof LdcInsnNode constant) reference(constant.cst);
+            if (node instanceof InvokeDynamicInsnNode lambda) {
+                for (var arg : lambda.bsmArgs) {
+                    if (arg instanceof Handle handle) {
+                        if (handle.getTag() == H_NEWINVOKESPECIAL) enqueue(new Edge(handle.getOwner(), Kind.VALUE));
+                        boolean virtual = handle.getTag() == H_INVOKEVIRTUAL || handle.getTag() == H_INVOKEINTERFACE;
+                        if (!invoke(caller, handle.getOwner(), handle.getName(), handle.getDesc(), virtual)) return false;
+                    } else reference(arg);
+                }
+            }
+        }
+        return true;
+    }
+
+    private void escapes(Method caller, MethodNode method, AbstractInsnNode node, List<Set<AbstractInsnNode>> inputs) {
+        // Locals and casts preserve origins. A receiver passed to inspected code is tracked as 'this' there.
+        int first = switch (node.getOpcode()) {
+            case ARETURN, ATHROW, PUTSTATIC, INVOKESTATIC, INVOKEDYNAMIC -> 0;
+            case PUTFIELD, AASTORE -> inputs.size() - 1;
+            case INVOKEVIRTUAL, INVOKEINTERFACE, INVOKESPECIAL -> {
+                var call = (MethodInsnNode) node;
+                Path source = sources.get(call.owner);
+                boolean inspected = inventory.classes.containsKey(call.owner) || source != null && !frameworks.contains(source);
+                boolean baseConstructor = call.owner.equals("java/lang/Object") && call.name.equals("<init>");
+                yield inspected || baseConstructor ? 1 : 0;
+            }
+            default -> inputs.size();
+        };
+        for (int i = first; i < inputs.size(); i++) {
+            for (var value : inputs.get(i)) {
+                if (value instanceof TypeInsnNode type && type.getOpcode() == NEW) {
+                    enqueue(new Edge(type.desc, Kind.VALUE));
+                } else if ((method.access & ACC_STATIC) == 0 && inventory.dependencies.containsKey(caller.owner())
+                        && Integer.valueOf(0).equals(inventory.flows.get(caller).parameters.get(value))) {
+                    enqueue(new Edge(caller.owner(), Kind.ESCAPED_RECEIVER));
+                }
+            }
+        }
+    }
+
+    private boolean invoke(Method caller, String owner, String name, String desc, boolean virtual) {
+        if (owner.equals("io/sentry/Sentry") && name.startsWith("capture")) {
+            inventory.violations.add("SK003: " + caller.display() + " calls " + owner.replace('/', '.') + "." + name
+                    + " external telemetry destination; use a reviewed disclosure boundary");
+            return false;
+        }
+        enqueue(new Edge(owner, virtual ? Kind.VIRTUAL : Kind.DIRECT, name, desc));
+        return true;
     }
 
     private void unsupported(Path path, String reason) {

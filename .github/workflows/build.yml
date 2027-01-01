@@ -15,13 +15,14 @@ env:
   PYTHONDONTWRITEBYTECODE: '1'
 
 jobs:
-  test:
+  producer:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     permissions:
       contents: read
       packages: read
     outputs:
+      invocation: ${{ steps.inputs.outputs.invocation }}
       version: ${{ steps.version.outputs.version }}
       previous: ${{ steps.version.outputs.previous }}
       release: ${{ steps.version.outputs.release }}
@@ -134,15 +135,138 @@ jobs:
         run: |
           python3 scripts/release.py stage "$RUNNER_TEMP/kernel-release"
           python3 scripts/check_distribution.py "$RUNNER_TEMP/kernel-release"
+      - name: Prepare one offline third-party seed and qualification invocation
+        id: inputs
+        if: steps.version.outputs.release == 'true'
+        run: |
+          python3 - <<'PY'
+          import os, runpy, uuid
+          from pathlib import Path
+          seed = runpy.run_path('scripts/test-conformance.py')['seed']
+          seed(Path.home() / '.m2/repository', Path(os.environ['RUNNER_TEMP']) / 'consumer-dependencies',
+               Path('taxi-generator/target/local-repository'))
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              print('invocation=' + str(uuid.uuid4()), file=output)
+          PY
+      - uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        if: steps.version.outputs.release == 'true'
+        with:
+          path: |
+            ${{ runner.temp }}/consumer-dependencies
+            ~/.m2/wrapper/dists
+          key: consumer-dependencies-${{ github.run_id }}-${{ github.run_attempt }}
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: steps.version.outputs.release == 'true'
+        with:
+          name: staged-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/kernel-release
+          retention-days: 1
+          if-no-files-found: error
+      - name: Retain verification reports
+        if: success() || failure()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: kernel-test-reports-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            **/target/surefire-reports/TEST-*.xml
+            **/target/failsafe-reports/TEST-*.xml
+            kernel/target/japicmp/
+          retention-days: 1
+          if-no-files-found: ignore
+
+  consumers:
+    needs: producer
+    if: needs.producer.outputs.release == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      matrix:
+        shard: [controls, projects, workflows, operations, disclosure]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: '25.0.4'
+      - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: |
+            ${{ runner.temp }}/consumer-dependencies
+            ~/.m2/wrapper/dists
+          key: consumer-dependencies-${{ github.run_id }}-${{ github.run_attempt }}
+          fail-on-cache-miss: true
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: staged-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/kernel-release
       - name: Qualify isolated consumers against the staged release
         id: qualification
-        if: steps.version.outputs.release == 'true'
         env:
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          INVOCATION: ${{ needs.producer.outputs.invocation }}
+          SHARD: ${{ matrix.shard }}
           JAVA_TOOL_OPTIONS: -XX:ActiveProcessorCount=2 -XX:TieredStopAtLevel=1 -Xmx1200m
         run: |
-          python3 scripts/qualification.py --repository "$HOME/.m2/repository" \
-            --invoker-repository taxi-generator/target/local-repository \
+          python3 scripts/qualification.py --repository "$RUNNER_TEMP/consumer-dependencies" \
+            --shard "$SHARD" --invocation "$INVOCATION" \
+            --stage "$RUNNER_TEMP/kernel-release" --output "$RUNNER_TEMP/kernel-qualification"
+      - name: Retain sanitised qualification failure only
+        if: failure() && steps.qualification.outcome == 'failure'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: failed-consumers-${{ matrix.shard }}-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/kernel-qualification-failure/failure.json
+          retention-days: 7
+          if-no-files-found: error
+      - name: Retain only validated partition evidence
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: part-${{ github.run_attempt }}-${{ matrix.shard }}
+          path: ${{ runner.temp }}/kernel-qualification
+          retention-days: 1
+          if-no-files-found: error
+
+  test:
+    needs: [producer, consumers]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Require successful production and every applicable partition
+        env:
+          PRODUCER: ${{ needs.producer.result }}
+          CONSUMERS: ${{ needs.consumers.result }}
+          RELEASE: ${{ needs.producer.outputs.release }}
+        run: |
+          test "$PRODUCER" = success
+          if [[ "$RELEASE" = true ]]; then test "$CONSUMERS" = success; else test "$RELEASE" = false; fi
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        if: needs.producer.outputs.release == 'true'
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        if: needs.producer.outputs.release == 'true'
+        with:
+          name: staged-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/kernel-release
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        if: needs.producer.outputs.release == 'true'
+        with:
+          pattern: part-${{ github.run_attempt }}-*
+          path: ${{ runner.temp }}/parts
+      - name: Validate complete qualification against the original staged bytes
+        id: qualification
+        if: needs.producer.outputs.release == 'true'
+        env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          INVOCATION: ${{ needs.producer.outputs.invocation }}
+        run: |
+          for part in "$RUNNER_TEMP/parts/part-$GITHUB_RUN_ATTEMPT-"*; do
+            mv "$part" "$RUNNER_TEMP/parts/${part##*/part-$GITHUB_RUN_ATTEMPT-}"
+          done
+          python3 scripts/qualification.py --combine "$RUNNER_TEMP/parts" --invocation "$INVOCATION" \
             --stage "$RUNNER_TEMP/kernel-release" --output "$RUNNER_TEMP/kernel-qualification"
       - name: Retain sanitised qualification failure only
         if: failure() && steps.qualification.outcome == 'failure'
@@ -153,7 +277,7 @@ jobs:
           retention-days: 7
           if-no-files-found: error
       - name: Retain validated qualification and safe evidence
-        if: steps.version.outputs.release == 'true'
+        if: needs.producer.outputs.release == 'true'
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: kernel-qualification-${{ github.sha }}-${{ github.run_attempt }}-${{ steps.qualification.outputs.checksum }}
@@ -161,21 +285,10 @@ jobs:
           retention-days: 30
           if-no-files-found: error
       - name: Retain exact tested release
-        if: steps.version.outputs.release == 'true'
+        if: needs.producer.outputs.release == 'true'
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: kernel-release-${{ github.sha }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/kernel-release
           retention-days: 30
           if-no-files-found: error
-      - name: Retain verification reports
-        if: always()
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
-        with:
-          name: kernel-test-reports-${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            **/target/surefire-reports/TEST-*.xml
-            **/target/failsafe-reports/TEST-*.xml
-            kernel/target/japicmp/
-          retention-days: 1
-          if-no-files-found: ignore

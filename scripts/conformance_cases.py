@@ -4,14 +4,14 @@ from pathlib import Path
 
 # These synthetic pins belong to the external test driver, never the candidate Maven module.
 PROFILES = {
-    'filing-alias/1.0': '2b32996bed1bf9ab82c0fb262b3f090bc27542ae108e47e64e39068df626ba23',
-    'workflows/1.2': 'f73d08de0f32a0dd343407deff1281817512135f6e1f0f855a2cfed38c6b65d0',
-    'workflows/1.0': '74dedf21c01ed6e84b09f80d648fa751b837f0a017b893fe09305ef462b48d16',
-    'workflows/1.1': 'aefb83560a44576e52bcdcddc523c3c76381b6fa328cf5e9fcb4166d6a62eb0d',
-    'filing/1.0': '8bffeaeecc3cfd2503448d42091856286d5e01d51525e5b38fabce24a64d719d',
-    'filing/1.1': 'b253aabf22e9d1c88e6dfdd73f77f860cad22ceea010561ae67f9b13471f67ef',
-    'project/1.0': '1c97a4c9ba6341e3da8139762a4f95ff86d3f24c644a12df09a64c34c1e5d4f3',
-    'crm/1.0': '37e6d98cbc045a668cbe29a2fe56a6509b4d31a2178cab52bafd938d172ca104',
+    'filing-alias/1.0': '9088e88d10ddaa4cb654ca1c3de6c335dffeb367138b3e422fb925df734fd6f0',
+    'workflows/1.2': '579542af31d3d0db68fbd10ea55046a8c6f8ccd31d315202c82afd63b47e4cb9',
+    'workflows/1.0': '10d0329d9709d4edc0fac929fedb6f01bf17ad1b93a096847e5b0ef05f9ab4c8',
+    'workflows/1.1': '6d707321fc17fb23ad89b0109cbb3a9368e7efd4eef3ca5f663ca2b392af3895',
+    'filing/1.0': 'c9bef5c0929559aeb85b55ef950fb91ff9cca3ba610698bad68f6d4d594bc83e',
+    'filing/1.1': '18315e384f09aa9ca81925514e7bb4731de65350d2f054aaf206133db5b385d3',
+    'project/1.0': '157a62365aaf4f44a2c98805f0772909b70a882f460df7c7669591056da6f53c',
+    'crm/1.0': '2222709fb962560c958144fc2e8cf14e8a2b3cce174c0c897c47180addd3c20f',
 }
 
 
@@ -74,10 +74,10 @@ CASES = {
     'missing-goal': ('rejected', 'SK009', 0),
     'skipped': ('fail', 'SK009', 0),
     'stale': ('fail', 'SK009', 0),
-    'mismatched-hash': ('fail', 'SK008', ENABLED),
+    'mismatched-hash': ('fail', 'SK008', 0),
     'mismatched-hash-false': ('disabled', '', ORDINARY),
-    'wrong-runtime': ('fail', 'SK008', ENABLED),
-    'wrong-generator': ('fail', 'SK008', ENABLED),
+    'wrong-runtime': ('fail', 'SK008', 0),
+    'wrong-generator': ('fail', 'SK008', 0),
     'dependency-positive': ('pass', '', ENABLED + 1),
     'direct-projector': ('fail', 'SK001', ENABLED),
     'eligibility': ('fail', 'SK004', ENABLED),
@@ -96,12 +96,12 @@ REQUIRED_DETAILS = {
     'history-tamper': ('invalid historical rows for V1', 'restore the pinned synthetic predecessor'),
     'multi-cross-scope': ('packProjector', 'writes ledger_filing_change', 'PROJECTOR', 'isolate the canonical mutation'),
     'multi-unproved': ('mismatched JUnit evidence', 'ShippingActions.ship', 'accept-worker'),
-    'profile-before-parcel': ('profile=workflows', 'observed=6b41e3e5', 'independently pinned profile'),
+    'profile-before-parcel': ('profile=workflows', 'observed=cd5383b3', 'independently pinned profile'),
     'profile-missing': ('ledgerling', 'missing-or-ambiguous', 'independently pinned profile'),
     'profile-unapproved': ('ledgerling', 'expected=' + '0' * 64, 'independently pinned profile'),
     'profile-modified': ('ledgerling', 'profile=filing', 'independently pinned profile'),
     'profile-wrong-application': ('ledgerling', 'keep-in-touch-crm', 'independently pinned profile'),
-    'profile-obsolete': ('ledgerling', 'profile=filing', 'observed=d3031cdb', 'independently pinned profile'),
+    'profile-obsolete': ('ledgerling', 'profile=filing', 'observed=57caa4b0', 'independently pinned profile'),
     'wrong-transition': ('wrong projected row', 'POST /presentation/intents/', 'check handler'),
     'crm': ('CrmContactQueries', 'crm_contact', 'crm_contact_engagement_projection', 'SK003', 'contacts return'),
     'missing-goal': ('bind', 'conformance to verify'),
@@ -143,3 +143,42 @@ for name, target in (
     CASES['package-' + name] = ('fail', 'SK008', 0)
     REQUIRED_DETAILS['package-' + name] = (target,)
     PACKAGE_CONTROLS['package-' + name] = 'baseline'
+
+PIN_PROBES = {'mismatched-hash': 'saas-kernel-acceptance-contract', 'wrong-runtime': 'saas-kernel',
+              'wrong-generator': 'saas-kernel-taxi-generator'}
+PROBE_CONTROLS = {**PACKAGE_CONTROLS, **dict.fromkeys(PIN_PROBES, 'baseline')}
+
+# Keep incremental reruns, packaging controls and projector comparisons in their original workspaces.
+SHARDS = {
+    'controls': {'adoption', 'baseline', 'incremental-disabled', 'package-second-main', 'presentation',
+                 'stale', 'skipped', 'crm', 'mismatched-hash-false', 'missing-goal', *PROBE_CONTROLS},
+    'projects': {'remodelled', 'dependency-positive', 'project', 'history', 'dependency-project',
+                 'dependency-history', 'project-omitted', 'history-false', 'dependency-project-omitted'},
+    'workflows': {'profile-upgrade', 'greenfield', 'multi-workflow', 'history-tamper', 'multi-unproved',
+                  'multi-cross-scope', 'migration-tamper', 'second-owner', 'profile-before-parcel', 'profile-missing',
+                  'profile-unapproved', 'profile-modified', 'profile-wrong-application', 'profile-obsolete'},
+    'operations': {'direct-projector', 'eligibility', 'unresolved', 'extra-route', 'extra-proven',
+                   'denial-body', 'denial-header', 'wrong-transition'},
+    'disclosure': {'logging', 'logging-false', 'logging-omitted', 'second-output', 'second-output-false',
+                   'second-output-omitted', 'project-false', 'history-omitted', 'dependency-project-false',
+                   'dependency-history-omitted', 'dependency-history-false'},
+}
+
+
+def check_inventories(directory):
+    """Compare across runners only after every case has supplied its own fresh test results."""
+    def names(case):
+        return (directory / case / 'cases.txt').read_text().splitlines()
+
+    baseline = names('baseline')
+    for name, (status, _, tests) in CASES.items():
+        if not tests or name in ('adoption', 'crm') or status == 'rejected':
+            continue
+        wanted = baseline
+        if name.startswith(('project', 'history', 'dependency-')) or name == 'remodelled':
+            wanted = [n.replace('Filing', 'Project') for n in baseline]
+            wanted.append('io.github.gmcnicol.ledgerling.TypedWorkflowTests.approvesProjectAndStartsDeliveryWithSharedHistory')
+        if status == 'disabled':
+            wanted = [n for n in wanted if not n.startswith('io.github.gmcnicol.ledgerling.StorageLifecycleTests.')]
+        if sorted(names(name)) != sorted(wanted):
+            raise ValueError(f'{name}: passing test cases differ from expected baseline')

@@ -10,7 +10,8 @@ import sys
 import tempfile
 import uuid
 
-from conformance_cases import CASES, PACKAGE_CONTROLS, REQUIRED_DETAILS, review
+from conformance_cases import (CASES, PIN_PROBES, PROBE_CONTROLS, REQUIRED_DETAILS, SHARDS,
+                               check_inventories, review)
 from release import (CONTRACT, GENERATOR, GROUP, MAX_METADATA, ROOT, RUNTIME, ReleaseError, digest,
                      external_directory, properties, read_file, require, unique_object, verify)
 
@@ -22,7 +23,7 @@ def fresh_run(value, seen):
 
 
 def check_report(name, case, data, record, seen):
-    if name not in PACKAGE_CONTROLS:
+    if name not in PROBE_CONTROLS:
         fresh_run(case['run'], seen)
     report = properties(data.replace(rb'\:', b':').replace(rb'\=', b'='))
     version = record['version']
@@ -128,7 +129,8 @@ def check_operations(name, report, pins):
             'Incomplete lifecycle or disclosure evidence: ' + name)
 
 
-def evidence(directory, stage, record, build, invocation=None):
+def evidence(directory, stage, record, build, invocation=None, shard=None):
+    selected = SHARDS[shard] if shard else set(CASES)
     """Reconcile the same evidence at creation and promotion, not a claimed green summary."""
     files = {'results.json': read_file(directory / 'results.json', MAX_METADATA)}
     results = json.loads(files['results.json'], object_pairs_hook=unique_object)
@@ -136,16 +138,18 @@ def evidence(directory, stage, record, build, invocation=None):
     expected = {'schema': 2, 'source': record['sha'], 'tree': record['tree'],
                 'invocation': invocation or results['invocation'], 'rules': 'SK001-SK009/' + record['version'],
                 'receipt': digest(read_file(stage / 'release.json', MAX_METADATA)), 'cases': cases}
-    require(type(results['schema']) is int and results == expected and isinstance(cases, dict) and cases.keys() == CASES.keys(),
+    require(type(results['schema']) is int and results == expected and isinstance(cases, dict) and cases.keys() == selected,
             'Wrong qualification inputs, invocation or case matrix')
-    require({p.name for p in directory.iterdir() if p.is_dir()} == set(CASES), 'Wrong qualification case directories')
+    require({p.name for p in directory.iterdir() if p.is_dir()} == selected, 'Wrong qualification case directories')
     seen = set()
     fresh_run(results['invocation'], seen)
     controls = {}
     mutations = set()
     for name, (status, rule, tests) in CASES.items():
+        if name not in selected:
+            continue
         case = cases[name]
-        control = PACKAGE_CONTROLS.get(name)
+        control = PROBE_CONTROLS.get(name)
         code = None if control else int(status in ('fail', 'rejected'))
         keys = {'status', 'rule', 'tests', 'exit', 'detail', 'run', 'report'}
         if control:
@@ -184,19 +188,29 @@ def evidence(directory, stage, record, build, invocation=None):
                     and all(line.strip() for line in passed), 'Missing exit or passing tests: ' + name)
         if status in ('pass', 'fail'):
             report = check_report(name, case, data['result.properties'], record, seen)
-            if name in PACKAGE_CONTROLS.values():
+            if name in PROBE_CONTROLS.values():
                 require(re.fullmatch('[0-9a-f]{64}', report['application']) and report['application'] not in controls.values(),
                         'Invalid packaging control: ' + name)
                 controls[name] = report['application']
             if control:
-                mutation = report['application']
                 proof = json.loads(data['probe.json'], object_pairs_hook=unique_object)
                 require(not present.intersection({'exit-code', 'cases.txt'}) and case['control'] == control
-                        and case['run'] == cases[control]['run'] and case['detail'].startswith('SK008:')
-                        and re.fullmatch('[0-9a-f]{64}', mutation) and mutation not in mutations
-                        and mutation not in controls.values()
-                        and proof == {'case': name, 'original': controls[control], 'mutation': mutation},
-                        'Wrong packaging probe: ' + name)
+                        and case['run'] == cases[control]['run'] and case['detail'].startswith('SK008:'),
+                        'Wrong probe control: ' + name)
+                if name in PIN_PROBES:
+                    artifact = PIN_PROBES[name]
+                    pins = {key: report[key] for key in (GENERATOR, RUNTIME, CONTRACT)}
+                    pins[artifact] = '0' * 64
+                    diagnostic = f"SK008: cannot match {artifact}:{record['version']} expected={pins[artifact]} actual={report[artifact]};"
+                    require(proof == {'case': name, 'pins': pins} and case['detail'].startswith(diagnostic),
+                            'Wrong producer hash probe: ' + name)
+                else:
+                    mutation = report['application']
+                    require(re.fullmatch('[0-9a-f]{64}', mutation) and mutation not in mutations
+                            and mutation not in controls.values()
+                            and proof == {'case': name, 'original': controls[control], 'mutation': mutation},
+                            'Wrong packaging probe: ' + name)
+                    mutations.add(mutation)
                 mutations.add(mutation)
         elif status == 'rejected' and tests:
             fresh_run(case['run'], seen)
@@ -205,11 +219,13 @@ def evidence(directory, stage, record, build, invocation=None):
         else:
             require(case['run'] == case['report'] == '' and 'result.properties' not in data, 'Stale verdict: ' + name)
         files.update({name + '/' + key: value for key, value in data.items()})
+    if not shard:
+        check_inventories(directory)
     receipt = {'schema': 1, 'build': build, 'invocation': results['invocation'], 'rules': results['rules'],
                'source': record['sha'], 'tree': record['tree'], 'version': record['version'],
                'checksums': digest(read_file(stage / 'SHA256SUMS', MAX_METADATA)),
                'files': {key: digest(value) for key, value in files.items()}}
-    files['qualification.json'] = (json.dumps(receipt, indent=2, sort_keys=True) + '\n').encode()
+    files['part.json' if shard else 'qualification.json'] = (json.dumps(receipt, indent=2, sort_keys=True) + '\n').encode()
     return files
 
 
@@ -224,9 +240,9 @@ def verify_qualification(directory, stage, record, build, checksum):
 def failure_case(path, name):
     """Never copy logs, exception text, commands, paths or arbitrary Maven properties into CI evidence."""
     status, rule, tests = CASES[name]
-    if name in PACKAGE_CONTROLS:
-        return {'case': name, 'category': 'conformance', 'reason': 'invalid-packaging-probe',
-                'expected': {'control': PACKAGE_CONTROLS[name], 'rule': rule, 'exit': None, 'tests': 0}}
+    if name in PROBE_CONTROLS:
+        return {'case': name, 'category': 'conformance', 'reason': 'invalid-verifier-probe',
+                'expected': {'control': PROBE_CONTROLS[name], 'rule': rule, 'exit': None, 'tests': 0}}
     code = (path / 'exit-code').read_text().strip() if (path / 'exit-code').is_file() else ''
     log = (path / 'maven.log').read_text(errors='replace') if (path / 'maven.log').is_file() else ''
     rules = sorted(set(re.findall(r'\bSK00[1-9](?=[: ])', log)))
@@ -263,7 +279,7 @@ def record_failure(output, results, invocation, phase, code, error):
     failed = []
     for name in CASES:
         path = results / name
-        marker = 'result.properties' if name in PACKAGE_CONTROLS else 'cases.txt'
+        marker = 'result.properties' if name in PROBE_CONTROLS else 'cases.txt'
         if path.is_dir() and (not (path / marker).exists() or str(error).endswith(': ' + name)):
             failed.append(failure_case(path, name))
     report = {'status': 'failed', 'phase': phase, 'invocation': invocation, 'consumer-exit': code, 'cases': failed,
@@ -287,17 +303,49 @@ def record_failure(output, results, invocation, phase, code, error):
     print('Qualification failure: ' + json.dumps(report, sort_keys=True), file=sys.stderr)
 
 
-def qualify(repository, stage, output, invoker_repository=None):
+def write_files(directory, files):
+    directory.mkdir(mode=0o700)
+    for name, data in files.items():
+        path = directory / name
+        path.parent.mkdir(exist_ok=True)
+        with path.open('xb') as stream:
+            stream.write(data)
+
+
+def combine_parts(parts, results, stage, record, build, invocation):
+    require({p.name for p in parts.iterdir()} == SHARDS.keys(), 'Wrong qualification partitions')
+    combined = {}
+    files = {}
+    for shard, selected in SHARDS.items():
+        folder = parts / shard
+        require({p.name for p in folder.iterdir()} == selected | {'part.json', 'results.json'}, 'Wrong shard contents')
+        part = evidence(folder, stage, record, build, shard=shard)
+        require(part.pop('part.json') == read_file(folder / 'part.json', MAX_METADATA), 'Wrong shard receipt')
+        summary = json.loads(part.pop('results.json'), object_pairs_hook=unique_object)
+        cases = summary.pop('cases')
+        require(summary['invocation'] == invocation and not combined.keys() & cases.keys(), 'Mixed or repeated shard')
+        combined.update(cases)
+        files.update(part)
+    summary['cases'] = combined
+    files['results.json'] = (json.dumps(summary, indent=2, sort_keys=True) + '\n').encode()
+    write_files(results, files)
+
+
+def qualify(stage, output, repository=None, invoker_repository=None, shard=None, combine=None, invocation=None):
     stage = external_directory(ROOT, stage)
     output = external_directory(ROOT, output, new=True)
     require(not output.is_relative_to(stage), 'Evidence must be outside the payload')
-    invocation = str(uuid.uuid4())
+    require(not (shard and combine), 'Cannot combine and run a partition together')
+    require(bool(shard or combine) == bool(invocation), 'Only partitioned runs take a common invocation')
+    invocation = invocation or str(uuid.uuid4())
     with tempfile.TemporaryDirectory() as scratch:
         results = Path(scratch) / 'results'
         command = [sys.executable, 'scripts/test-conformance.py', '--repository', str(repository),
                    '--stage', str(stage), '--output', str(results), '--invocation', invocation]
         if invoker_repository is not None:
             command.extend(['--invoker-repository', str(invoker_repository)])
+        if shard:
+            command.extend(['--shard', shard])
         phase, code = 'stage-verification', None
         try:
             record = verify(ROOT, stage)
@@ -307,26 +355,29 @@ def qualify(repository, stage, output, invoker_repository=None):
                 build = {'repository': os.environ['GITHUB_REPOSITORY'], 'head': os.environ['PR_HEAD_SHA'],
                          'run': int(os.environ['GITHUB_RUN_ID']), 'attempt': int(os.environ['GITHUB_RUN_ATTEMPT'])}
                 require(record['sha'] == os.environ['GITHUB_SHA'], 'Wrong PR checkout')
-            phase = 'consumer'
-            with (Path(scratch) / 'consumer.log').open('wb') as stream:
-                code = subprocess.run(command, cwd=ROOT, stdout=stream, stderr=subprocess.STDOUT).returncode
-            require(code == 0, 'External consumer qualification failed')
+            if combine:
+                phase = 'combine'
+                combine_parts(combine, results, stage, record, build, invocation)
+            else:
+                phase = 'consumer'
+                log = Path(scratch) / 'consumer.log'
+                with log.open('wb') as stream:
+                    code = subprocess.run(command, cwd=ROOT, stdout=stream, stderr=subprocess.STDOUT).returncode
+                for line in log.read_text(errors='replace').splitlines():
+                    if re.fullmatch(r'[a-z0-9-]+: OK \(Maven [01], \d+ passing tests, \d+\.\ds\)', line):
+                        print(line)
+                require(code == 0, 'External consumer qualification failed')
             phase = 'stage-recheck'
             require(verify(ROOT, stage) == record and read_file(stage / 'SHA256SUMS', MAX_METADATA) == checksums,
                     'Stage changed during qualification')
             phase = 'evidence-validation'
-            files = evidence(results, stage, record, build, invocation)
+            files = evidence(results, stage, record, build, invocation, shard)
             phase = 'evidence-write'
-            checksum = digest(files['qualification.json'])
+            checksum = digest(files['part.json' if shard else 'qualification.json'])
             with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
                 ready = Path(tmp) / 'ready'
-                ready.mkdir(mode=0o700)
-                for name, data in files.items():
-                    path = ready / name
-                    path.parent.mkdir(exist_ok=True)
-                    with path.open('xb') as stream:
-                        stream.write(data)
-                if os.environ.get('GITHUB_OUTPUT'):
+                write_files(ready, files)
+                if not shard and os.environ.get('GITHUB_OUTPUT'):
                     with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as stream:
                         stream.write('checksum=' + checksum + '\n')
                 ready.rename(output)
@@ -334,13 +385,18 @@ def qualify(repository, stage, output, invoker_repository=None):
             # Archive, XML and helper failures can contain untrusted data. Fail with a fixed phase only.
             record_failure(output, results, invocation, phase, code, error)
             raise ReleaseError('Failure in ' + phase + '; see sanitised failure.json') from None
-    print(f'Validated {len(CASES)} external cases; qualification SHA-256: {checksum}')
+    print(f'Validated {len(SHARDS[shard]) if shard else len(CASES)} external cases; evidence SHA-256: {checksum}')
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--invoker-repository', type=Path)
-    for option in ('--repository', '--stage', '--output'):
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument('--repository', type=Path)
+    source.add_argument('--combine', type=Path)
+    parser.add_argument('--shard', choices=SHARDS)
+    parser.add_argument('--invocation')
+    for option in ('--stage', '--output'):
         parser.add_argument(option, type=Path, required=True)
     try:
         qualify(**vars(parser.parse_args()))

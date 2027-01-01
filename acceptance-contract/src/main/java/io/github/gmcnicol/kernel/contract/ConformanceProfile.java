@@ -49,7 +49,7 @@ record ConformanceProfile(Properties pins, String binding) {
             boolean scoped = "2".equals(a.getProperty("schema"));
             if (!scoped) match(context + " schema", "1", a.getProperty("schema"));
             match(context + " purpose", purpose, a.getProperty("purpose"));
-            match(context + " rules", "SK001-SK009/0.4.4", a.getProperty("rules"));
+            match(context + " rules", "SK001-SK009/0.4.5", a.getProperty("rules"));
             if (!a.getProperty("version").matches("1\\.(0|[1-9][0-9]*)")) throw invalid(context, "version 1.x", "unsupported");
             if (now.isBefore(Instant.parse(a.getProperty("from"))) || !now.isBefore(Instant.parse(a.getProperty("until"))))
                 throw invalid(context, "current approval", "outside validity");

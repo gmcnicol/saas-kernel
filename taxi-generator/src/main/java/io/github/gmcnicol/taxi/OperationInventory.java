@@ -135,6 +135,15 @@ final class OperationInventory {
                 + "KafkaListener|RabbitListener|JmsListener|PostConstruct|PreDestroy);");
     }
 
+    BytecodeFlow flow(Method id, MethodNode method) {
+        try {
+            return flows.computeIfAbsent(id, ignored -> new BytecodeFlow(method));
+        } catch (IllegalArgumentException | IndexOutOfBoundsException | NoSuchElementException unsupported) {
+            violations.add("SK006: " + id.display() + " has unsupported bytecode; use a statically traceable Java method");
+            return null;
+        }
+    }
+
     private void inspect(Method id, MethodNode method) {
         for (String parent : ancestors(id.owner)) {
             var declaration = methods.get(new Method(parent, id.name, id.desc));
@@ -153,14 +162,8 @@ final class OperationInventory {
             violations.add("SK006: " + id.display() + path(id)
                     + " native operation; supply an inspected Java implementation");
         }
-        BytecodeFlow flow;
-        try {
-            flow = new BytecodeFlow(method);
-        } catch (IllegalArgumentException | IndexOutOfBoundsException | NoSuchElementException unsupported) {
-            violations.add("SK006: " + id.display() + " has unsupported bytecode; use a statically traceable Java method");
-            return;
-        }
-        flows.put(id, flow);
+        var flow = flow(id, method);
+        if (flow == null) return;
         int line = 0;
         for (var node : method.instructions) {
             if (node instanceof LineNumberNode number) line = number.line;

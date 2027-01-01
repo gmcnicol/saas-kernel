@@ -31,15 +31,12 @@ class AuthorisedReadTests implements io.github.gmcnicol.kernel.contract.Authoris
                 postgres::getJdbcUrl, postgres::getUsername, postgres::getPassword);
     }
     // Only the test fixture uses this pool. Runtime reads still use the restricted Application connection.
-    private static final HikariDataSource fixture = new HikariDataSource();
+    private static HikariDataSource fixture;
     private static JdbcTemplate admin;
 
     // Resolve the runtime template first so Flyway sees an empty schema on first boot.
     @BeforeAll static void prepareReadTables(@Autowired JdbcTemplate runtime) {
-        fixture.setJdbcUrl(postgres.getJdbcUrl());
-        fixture.setUsername(postgres.getUsername());
-        fixture.setPassword(postgres.getPassword());
-        fixture.setMaximumPoolSize(2);
+        fixture = FixtureDatabase.pool(postgres);
         admin = new JdbcTemplate(fixture);
         admin.execute("CREATE TABLE read_filing (tenant_id text, practice text, id text, assigned_client text, reference text, notes text)");
         admin.execute("ALTER TABLE read_filing ENABLE ROW LEVEL SECURITY");
