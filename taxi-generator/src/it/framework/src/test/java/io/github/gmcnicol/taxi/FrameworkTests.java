@@ -62,9 +62,87 @@ class FrameworkTests {
                 && failure.getMessage().contains("writes history"), failure.getMessage());
     }
 
+    private static final String JWT = """
+            import org.springframework.security.oauth2.jwt.*;
+            import org.springframework.security.oauth2.core.*;
+            import org.springframework.context.annotation.Bean;
+            """;
+    private static final String INJECTED = JWT + """
+            @org.springframework.context.annotation.Configuration(proxyBeanMethods = false)
+            class Wiring {
+                static final class Reader {
+                    private final JwtDecoder decoder;
+                    private Reader(JwtDecoder decoder) { this.decoder = decoder; }
+                    Jwt read(String token) { return decoder.decode(token); }
+                }
+                @Bean static Reader reader(String uri, String issuer) {
+                    var decoder = NimbusJwtDecoder.withJwkSetUri(uri).build();
+                    decoder.setJwtValidator(new DelegatingOAuth2TokenValidator<>(
+                            JwtValidators.createDefaultWithIssuer(issuer), new Check()));
+                    return new Reader(decoder);
+                }
+            }
+            final class Check implements OAuth2TokenValidator<Jwt> {
+                public OAuth2TokenValidatorResult validate(Jwt jwt) {
+                    return OAuth2TokenValidatorResult.success();
+                }
+            }
+            """;
+
+    @Test void freshDecoderUsesOnlyTheBoundImplementation() throws Exception {
+        var graph = runtimeGraph();
+        verify(compile(JWT + """
+                class Sample {
+                    static Jwt viaInterface(String uri, String token) {
+                        JwtDecoder decoder = NimbusJwtDecoder.withJwkSetUri(uri).build();
+                        return decoder.decode(token);
+                    }
+                    static Jwt direct(String uri, String token) {
+                        return NimbusJwtDecoder.withJwkSetUri(uri).build().decode(token);
+                    }
+                    static JwtDecoder withIssuer(String uri, String issuer) {
+                        var decoder = NimbusJwtDecoder.withJwkSetUri(uri).build();
+                        decoder.setJwtValidator(JwtValidators.createDefaultWithIssuer(issuer));
+                        return decoder;
+                    }
+                }
+                """), graph);
+        var injected = compile(INJECTED);
+        verify(injected, graph);
+        var partial = new LinkedHashMap<>(graph);
+        assertTrue(partial.values().remove("spring-web-7.0.12.jar"));
+        var missing = assertThrows(MojoFailureException.class, () -> verify(injected, partial));
+        assertTrue(missing.getMessage().contains("decoder dependencies"), missing.getMessage());
+        var write = compile(INJECTED.replace("return OAuth2TokenValidatorResult.success();", """
+                new org.springframework.jdbc.core.JdbcTemplate().update("insert into history values (1)");
+                return OAuth2TokenValidatorResult.success();"""));
+        var failure = assertThrows(MojoFailureException.class, () -> verify(write, graph));
+        assertTrue(failure.getMessage().contains("SK002: Check.validate")
+                && failure.getMessage().contains("writes history"), failure.getMessage());
+    }
+
+    @Test void unboundDecodersAndValidatorDelegatesAreNotStockCalls() throws Exception {
+        var graph = runtimeGraph();
+        for (String source : java.util.List.of(
+                JWT + "class Sample { Jwt read(JwtDecoder d, String t) { return d.decode(t); } }",
+                JWT + "class Sample { Jwt read(JwtDecoder other, String uri, String token) { "
+                        + "JwtDecoder d = uri.isEmpty() ? other : NimbusJwtDecoder.withJwkSetUri(uri).build(); return d.decode(token); } }",
+                INJECTED.replace("private Reader(", "public Reader("),
+                INJECTED.replace("@Bean static Reader", "static Reader"),
+                INJECTED.replace("@Bean static Reader", "static Reader other(JwtDecoder d) { return new Reader(d); } @Bean static Reader"),
+                INJECTED.replace("new Reader(decoder)", "new Reader(token -> null)"),
+                INJECTED.replace("new Check()", "unknown").replace("String issuer)", "String issuer, OAuth2TokenValidator<Jwt> unknown)"),
+                INJECTED.replace("return OAuth2TokenValidatorResult.success();", "return delegate.validate(jwt);")
+                        .replace("public OAuth2TokenValidatorResult", "OAuth2TokenValidator<Jwt> delegate; public OAuth2TokenValidatorResult"))) {
+            var sample = compile(source);
+            var failure = assertThrows(MojoFailureException.class, () -> verify(sample, graph));
+            assertTrue(failure.getMessage().contains("SK006:") && failure.getMessage().contains("unbound JWT"), failure.getMessage());
+        }
+    }
+
     @Test void decoderConstructionRequiresTheReviewedImplementationsWithoutShadows() throws Exception {
         var graph = runtimeGraph();
-        var sample = compile(DECODER);
+        var samples = java.util.List.of(compile(DECODER), compile(INJECTED));
         var substituted = work.resolve("nimbus-jose-jwt-10.9.1.jar");
         var shadow = compile("package com.nimbusds.jwt.proc; class DefaultJWTProcessor {}");
         String entry = "com/nimbusds/jwt/proc/DefaultJWTProcessor.class";
@@ -77,9 +155,11 @@ class FrameworkTests {
         replacement.put(substituted, substituted.getFileName().toString());
         graph.put(substituted, "shadow");
         for (var input : java.util.List.of(replacement, graph)) {
-            var failure = assertThrows(MojoFailureException.class, () -> verify(sample, input));
-            assertTrue(failure.getMessage().contains("SK006: Sample.decoder")
-                    && failure.getMessage().contains("decoder dependencies"), failure.getMessage());
+            for (var sample : samples) {
+                var failure = assertThrows(MojoFailureException.class, () -> verify(sample, input));
+                assertTrue(failure.getMessage().contains("SK006:")
+                        && failure.getMessage().contains("decoder dependencies"), failure.getMessage());
+            }
         }
     }
 

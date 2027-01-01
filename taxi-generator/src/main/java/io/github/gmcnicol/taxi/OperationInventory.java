@@ -63,6 +63,7 @@ final class OperationInventory {
     final Set<Method> routes = new LinkedHashSet<>();
     final Set<Method> jobs = new LinkedHashSet<>();
     final Set<Method> beans = new LinkedHashSet<>();
+    final Set<Method> validatorCallbacks = new LinkedHashSet<>();
     final Set<String> violations = new TreeSet<>();
     // The element passed by the library is not among the captured invokedynamic operands.
     final Map<Call, Set<AbstractInsnNode>> elements = new HashMap<>();
@@ -86,6 +87,7 @@ final class OperationInventory {
             for (var method : type.methods) methods.put(new Method(type.name, method.name, method.desc), method);
         }
         methods.forEach(this::inspect);
+        boundary.decoders.verifyInjection();
         for (var call : calls.values()) {
             if (call.instance() && call.target.name.matches("forEach|forEachOrdered|ifPresent|ifPresentOrElse|map|flatMap|filter|peek|anyMatch|allMatch|noneMatch")) {
                 for (var arg : call.argument(0)) {

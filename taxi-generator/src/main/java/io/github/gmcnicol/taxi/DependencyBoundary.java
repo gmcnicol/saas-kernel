@@ -1,5 +1,6 @@
 package io.github.gmcnicol.taxi;
 
+import static io.github.gmcnicol.taxi.DecoderBindings.*;
 import static io.github.gmcnicol.taxi.OperationInventory.*;
 import static org.objectweb.asm.Opcodes.*;
 
@@ -16,8 +17,6 @@ final class DependencyBoundary {
     private static final int MAX_BYTES = 2_000_000;
     private static final int MAX_CLASSES = 512;
     private static final int MAX_EDGES = 150_000;
-    private static final String DECODER = SPRING + "security/oauth2/jwt/NimbusJwtDecoder";
-    private static final String BUILDER = DECODER + "$JwkSetUriJwtDecoderBuilder";
     private static final java.util.regex.Pattern DECLARED_TYPE = java.util.regex.Pattern.compile("L([^;<]+)");
     private static final Set<String> COMPONENTS = Set.of("L" + SPRING + "context/annotation/Configuration;",
             "L" + SPRING + "context/annotation/Import;", "L" + SPRING + "stereotype/Component;",
@@ -31,7 +30,7 @@ final class DependencyBoundary {
     private final Set<String> ambiguous = new HashSet<>();
     private final Set<String> missingDecoderDependencies = new HashSet<>(FrameworkApi.DECODER_DEPENDENCIES);
     private final Set<Path> decoderJars = new HashSet<>();
-    private final Set<AbstractInsnNode> decoderCalls = new HashSet<>();
+    final DecoderBindings decoders;
     private boolean decoderShadow;
     private final Set<Path> frameworks = new HashSet<>();
     private final Map<Path, Set<String>> deferred = new HashMap<>();
@@ -61,6 +60,7 @@ final class DependencyBoundary {
     DependencyBoundary(OperationInventory inventory, Map<Path, String> artifacts) {
         this.inventory = inventory;
         this.artifacts = artifacts;
+        this.decoders = new DecoderBindings(inventory);
     }
 
     private static JarFile open(Path path) throws IOException {
@@ -143,6 +143,7 @@ final class DependencyBoundary {
                 }
             });
         }
+        decoders.collect();
         pending.addAll(inventory.classes.keySet());
         int remaining = MAX_BYTES;
         var indexed = new HashSet<String>();
@@ -251,10 +252,21 @@ final class DependencyBoundary {
         var flow = inventory.flow(caller, method);
         if (flow == null) return false;
         for (var node : method.instructions) {
+            if (decoders.bound.contains(node)) {
+                if (decoderShadow || !missingDecoderDependencies.isEmpty()) {
+                    inventory.violations.add("SK006: " + caller.display()
+                            + " requires complete, unshadowed reviewed decoder dependencies; check the Spring Security JOSE runtime graph");
+                    return false;
+                }
+                continue;
+            }
             var inputs = flow.operands.get(node);
             if (inputs != null) escapes(caller, method, node, inputs);
             if (node instanceof MethodInsnNode invoke) {
-                if (decoderCalls.contains(invoke)) continue;
+                if (inventory.validatorCallbacks.contains(caller) && invoke.owner.equals(VALIDATOR) && invoke.name.equals("validate")) {
+                    inventory.violations.add("SK006: " + caller.display() + " unbound JWT validator delegate; bind an inspected implementation");
+                    return false;
+                }
                 if (invoke.owner.equals(DECODER) && invoke.name.equals("withJwkSetUri")) {
                     if (!stockDecoder(caller, invoke, flow)) return false;
                     continue;
@@ -326,13 +338,8 @@ final class DependencyBoundary {
                 || !List.of(Set.of(factory)).equals(flow.operands.get(build))) {
             return unboundDecoder(caller);
         }
-        if (decoderShadow || !missingDecoderDependencies.isEmpty()) {
-            inventory.violations.add("SK006: " + caller.display()
-                    + " requires complete, unshadowed reviewed decoder dependencies; check the Spring Security JOSE runtime graph");
-            return false;
-        }
-        decoderCalls.add(factory);
-        decoderCalls.add(build);
+        decoders.bound.add(factory);
+        decoders.bound.add(build);
         return true;
     }
 
@@ -439,7 +446,7 @@ final class DependencyBoundary {
     }
 
     void check(Call call, Set<String> generated) {
-        if (decoderCalls.contains(call.instruction())) return;
+        if (decoders.bound.contains(call.instruction())) return;
         String owner = call.target().owner();
         if (inventory.classes.containsKey(owner) || generated.contains(owner + ".class") || owner.startsWith("[")) return;
         Path source = sources.get(owner);

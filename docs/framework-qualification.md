@@ -55,7 +55,40 @@ The verifier checks both JVM signatures and requires the fresh factory result to
 
 `FrameworkApi.DECODER_DEPENDENCIES` pins the 15 mandatory compile/runtime JARs resolved from `spring-security-oauth2-jose` under the fixture's Boot 4.1.4 dependency management. These include OAuth2 Core and JOSE 7.1.4, Nimbus JOSE + JWT 10.9.1 and Spring Framework 7.0.12. Missing, changed or shadowed implementations invalidate the construction. The pins do not grant other calls framework status. The verifier still checks surrounding Application operations, including a JDBC write after construction.
 
-The fixture compiles the caller and inspects its bytecode. It never runs the decoder, fetches keys or processes a token. This is not approval of the URI, credentials, JWT validation policy, optional providers or subsequent decoder operations.
+The fixture compiles the caller and inspects its bytecode. It never runs the decoder, fetches keys or processes a token. This is not approval of the URI, credentials, JWT validation policy or optional providers.
+
+## Bound JWT decoder use
+
+Starting with 0.4.7, [DecoderBindings](../taxi-generator/src/main/java/io/github/gmcnicol/taxi/DecoderBindings.java) also checks `decode(String)` on that fresh result. A local variable may have type `JwtDecoder` or `NimbusJwtDecoder`: the bytecode must identify one stock builder result, not a parameter, a choice of implementations or a claim about the declared type. This avoids treating an unrelated `SupplierJwtDecoder` as the receiver.
+
+For constructor injection, make the wiring visible, for example inside a Spring configuration:
+
+```java
+static final class Reader {
+    private final JwtDecoder decoder;
+
+    private Reader(JwtDecoder decoder) {
+        this.decoder = decoder;
+    }
+
+    Jwt read(String token) {
+        return decoder.decode(token);
+    }
+}
+
+@Bean
+static Reader reader(String uri, String issuer) {
+    var decoder = NimbusJwtDecoder.withJwkSetUri(uri).build();
+    decoder.setJwtValidator(JwtValidators.createDefaultWithIssuer(issuer));
+    return new Reader(decoder);
+}
+```
+
+Supply the trusted URI and issuer from your configuration. The verifier requires an unannotated final Application class with one private, unannotated `JwtDecoder` constructor. It must assign its argument directly to the private final, unannotated field. Every constructor call must pass a fresh decoder from an inspected Application `@Bean` method. A constructor reference, another caller with an unknown argument or implicit container selection is not binding evidence.
+
+The reviewed issuer factory composes Spring's defaults with issuer validation. For additional validation, the supported form is `new DelegatingOAuth2TokenValidator<>(JwtValidators.createDefaultWithIssuer(issuer), new Check())` as the argument to `setJwtValidator`. Use a fresh varargs array with directly constructed Application implementations of `OAuth2TokenValidator<Jwt>`. The verifier inspects their typed methods and compiler bridges. The bridge cast does not invoke every claim accessor. A stored or unknown validator is not a substitute. The fixture pairs a benign check with a JDBC write inside the same callback; the latter fails SK002.
+
+This is a static dispatch check, not a test of token validity. The pinned decoder still parses and processes the token, converts claims and runs the configured validators at runtime. Key retrieval, logging and validation remain Spring Security's responsibility. Other factories, configuration hooks, claim operations and validation policies are not approved by these call sites. Keep required security controls even when a different wiring pattern cannot be verified.
 
 ## Controls and limits
 

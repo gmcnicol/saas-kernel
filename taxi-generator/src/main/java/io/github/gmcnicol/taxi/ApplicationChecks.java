@@ -219,6 +219,7 @@ final class ApplicationChecks {
         var pending = new ArrayDeque<>(exclusive.keySet());
         pending.addAll(inventory.jobs);
         pending.addAll(inventory.beans);
+        pending.addAll(inventory.validatorCallbacks);
         for (var call : inventory.calls.values()) {
             if (inventory.dependencies.containsKey(call.caller().owner())
                     || inventory.dependencies.containsKey(call.target().owner())) pending.add(call.caller());
