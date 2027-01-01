@@ -13,6 +13,7 @@ import java.util.concurrent.ConcurrentLinkedQueue;
 import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import io.github.gmcnicol.kernel.contract.HttpRouteContract;
+import io.github.gmcnicol.kernel.contract.MvcRoutes;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
@@ -54,7 +55,8 @@ import org.testcontainers.utility.DockerImageName;
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
         "management.server.port=0", "kernel.intent-worker.polling-interval=5m"})
 @Import(ApplicationBootTests.TestUsers.class)
-@HttpRouteContract.Covers({"GET /presentation/ledgerling", "POST /presentation/intents/{offerId}"})
+@HttpRouteContract.Covers({"GET /presentation/ledgerling;mvc1;r=text/html",
+        "POST /presentation/intents/{offerId};mvc1;c=application/x-www-form-urlencoded;r=text/event-stream"})
 class ApplicationBootTests implements HttpRouteContract {
 
     @Container
@@ -86,13 +88,7 @@ class ApplicationBootTests implements HttpRouteContract {
         var origin = LedgerlingPresentationController.class.getProtectionDomain().getCodeSource();
         requestMappingHandlerMapping.getHandlerMethods().forEach((mapping, handler) -> {
             if (!origin.equals(handler.getBeanType().getProtectionDomain().getCodeSource())) return;
-            var verbs = mapping.getMethodsCondition().getMethods();
-            assertThat(verbs).as("SK006: specify an HTTP method").isNotEmpty();
-            for (var verb : verbs) {
-                for (String pattern : mapping.getPatternValues()) {
-                    routes.add(new Registration(verb.name(), pattern, handler.getMethod()));
-                }
-            }
+            routes.addAll(MvcRoutes.registrations(mapping, handler.getMethod()));
         });
         return routes;
     }
@@ -159,7 +155,8 @@ class ApplicationBootTests implements HttpRouteContract {
                 order by authorised_at desc limit 1
                 """, UUID.class, snapshot);
         UUID intent = UUID.randomUUID();
-        String path = get ? route.substring(4) + "?snapshotId=" + snapshot : route.substring(5).replace("{offerId}", offer.toString());
+        String pattern = route.split(";", 2)[0];
+        String path = get ? pattern.substring(4) + "?snapshotId=" + snapshot : pattern.substring(5).replace("{offerId}", offer.toString());
         var request = HttpRequest.newBuilder(URI.create("http://localhost:" + serverPort + path))
                 .header("Authorization", basic("accountant"));
         if (!get) {

@@ -6,7 +6,7 @@
     <parent>
         <groupId>io.github.gmcnicol</groupId>
         <artifactId>saas-kernel-reactor</artifactId>
-        <version>0.4.2</version>
+        <version>0.4.3</version>
     </parent>
     <artifactId>saas-kernel-acceptance-contract</artifactId>
     <name>Kernel Acceptance Contract</name>
@@ -27,6 +27,16 @@
             <groupId>io.github.gmcnicol</groupId>
             <artifactId>saas-kernel</artifactId>
             <version>${project.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework</groupId>
+            <artifactId>spring-webmvc</artifactId>
+            <optional>true</optional>
+        </dependency>
+        <dependency>
+            <groupId>jakarta.servlet</groupId>
+            <artifactId>jakarta.servlet-api</artifactId>
+            <scope>test</scope>
         </dependency>
         <dependency>
             <groupId>org.junit.jupiter</groupId>

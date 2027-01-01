@@ -213,13 +213,15 @@ final class StorageReview {
 
     static void storageOnly(List<String> reviewed, List<HttpRouteContract.Registration> routes) {
         var required = new HashSet<>(reviewed);
+        assertEquals(reviewed.size(), required.size(), "SK007 duplicate reviewed registration");
         var seen = new HashSet<String>();
-        for (var route : routes) assertTrue(seen.add(route.verb() + " " + route.pattern()),
+        for (var route : routes) assertTrue(seen.add(route.key()),
                 "SK007 ambiguous lifecycle at " + location(route) + "; register one verifiable handler per operation");
         var known = routes.stream().filter(route -> required.remove(location(route))).toList();
         assertTrue(required.isEmpty(), () -> "SK007 missing reviewed registrations at " + required + "; verify the actual lifecycle surface");
         for (var route : routes) {
             if (known.contains(route)) continue;
+            assertTrue(route.conditions().isEmpty(), "SK007 missing conditional operation in reviewed routes");
             var handler = route.handler();
             // SK002/003 independently constrain command effects, SK006/009 check each registered presentation alias.
             boolean command = route.verb().equals("POST") && handler.getReturnType() == void.class
@@ -252,6 +254,6 @@ final class StorageReview {
 
     private static String location(HttpRouteContract.Registration route) {
         var method = route.handler();
-        return route.verb() + " " + route.pattern() + " " + method.getDeclaringClass().getName() + "." + method.getName();
+        return route.key() + " " + method.getDeclaringClass().getName() + "." + method.getName();
     }
 }
