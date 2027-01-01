@@ -33,6 +33,32 @@ class DependencyBoundaryTests {
             }
             """;
 
+    @Test void incompleteGraphsIdentifyTheLimitAndNeverPass() throws Exception {
+        Path api = jar("Root", "package other; public class Root {}");
+        Path worker = compile(WORKER.formatted("new other.Root();"), api);
+        for (boolean large : List.of(false, true)) {
+            var source = new StringBuilder("package other; public class Root {}\n");
+            String field = large ? "static final String TEXT = \"" + "x".repeat(50_000) + "\";" : "";
+            for (int i = 0; i < (large ? 40 : 512); i++) {
+                source.append("class Leaf").append(i).append(" extends Root {").append(field).append("}\n");
+            }
+            String message = failure(worker, Map.of(jar("Root", source.toString()), MODULE));
+            assertTrue(message.contains("SK006: " + MODULE) && message.contains(large
+                    ? "aggregate byte budget 2000000" : "dependency class budget 512"), message);
+        }
+        Path heavy = jar("Root", "package other; public class Root { int n; void apply() {"
+                + "n++;".repeat(1000) + "} }");
+        String method = failure(worker, Map.of(heavy, MODULE));
+        assertTrue(method.contains("method instruction limit 4096") && method.contains("other/Root.apply"), method);
+        Path copy = Files.copy(api, work.resolve("copy.jar"));
+        assertTrue(failure(worker, Map.of(api, MODULE, copy, "copy")).contains("ambiguous class other/Root"));
+        try (var jar = new JarOutputStream(Files.newOutputStream(copy))) {
+            jar.putNextEntry(new JarEntry("other/Root.class"));
+            jar.write(new byte[]{1, 2, 3});
+        }
+        assertTrue(failure(worker, Map.of(copy, MODULE)).contains("unreadable class other/Root"));
+    }
+
     @Test void unrelatedJarAndItsMethodReferencesArePartOfTheSameOperationGraph() throws Exception {
         Path pure = jar("Adapter", """
                 package other;

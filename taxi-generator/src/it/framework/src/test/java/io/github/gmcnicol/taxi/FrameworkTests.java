@@ -19,14 +19,23 @@ import org.junit.jupiter.api.io.TempDir;
 class FrameworkTests {
     @TempDir Path work;
 
-    @Test void reviewedGraphDoesNotGrantAuthorityToApplicationCallbacksOrReplacementJars() throws Exception {
+    private Map<Path, String> runtimeGraph() throws Exception {
         var graph = new LinkedHashMap<Path, String>();
         for (String item : Files.readString(Path.of("target/runtime.txt")).strip().split(File.pathSeparator)) {
             var path = Path.of(item);
             graph.put(path, path.getFileName().toString());
         }
+        return graph;
+    }
+
+    @Test void reviewedGraphDoesNotGrantAuthorityToApplicationCallbacksOrReplacementJars() throws Exception {
+        var graph = runtimeGraph();
         assertTrue(graph.containsValue("spring-modulith-runtime-2.1.1.jar"));
         assertTrue(graph.containsValue("spring-web-7.0.12.jar"));
+        assertTrue(graph.containsValue("spring-messaging-7.0.12.jar"));
+        assertTrue(graph.containsValue("spring-context-support-7.0.12.jar"));
+        assertTrue(graph.containsValue("jackson-databind-2.21.9.jar"));
+        assertFalse(graph.containsValue("aopalliance-1.0.jar"));
         var view = compile("""
                 @org.springframework.web.bind.annotation.RestController
                 class View {
@@ -68,6 +77,16 @@ class FrameworkTests {
         var dispatch = assertThrows(MojoFailureException.class, () -> verify(unknown, graph));
         assertTrue(dispatch.getMessage().contains("unresolved dependency"), dispatch.getMessage());
 
+        for (String source : new String[]{
+                "class Use { org.springframework.messaging.MessageChannel channel; }",
+                "class Use { Class<?> type() { return org.springframework.messaging.Message.class; } }",
+                "@org.springframework.cache.annotation.EnableCaching class Use {}"}) {
+            var active = compile(source);
+            var refusal = assertThrows(MojoFailureException.class, () -> verify(active, graph));
+            assertTrue(refusal.getMessage().contains("SK006:") && refusal.getMessage().contains("budget"),
+                    refusal.getMessage());
+        }
+
         var replacement = work.resolve("spring-boot-autoconfigure-4.1.4.jar");
         try (var jar = new JarOutputStream(Files.newOutputStream(replacement))) {
             jar.putNextEntry(new JarEntry("META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports"));
@@ -77,6 +96,36 @@ class FrameworkTests {
         graph.put(replacement, replacement.getFileName().toString());
         var changed = assertThrows(MojoFailureException.class, () -> verify(view, graph));
         assertTrue(changed.getMessage().contains("unbounded automatic registration"), changed.getMessage());
+    }
+
+    @Test void unreviewedReplacementCannotDeferTheSameCallback() throws Exception {
+        var changed = work.resolve("spring-messaging-7.0.12.jar");
+        var graph = runtimeGraph();
+        assertTrue(graph.values().remove(changed.getFileName().toString()));
+        graph.put(changed, changed.getFileName().toString());
+        var empty = Files.createDirectory(work.resolve("empty"));
+        callback(changed, "");
+        assertTrue(verify(empty, graph).inventory().dependencies.containsKey(
+                "org/springframework/messaging/core/CachingDestinationResolverProxy"));
+        callback(changed, "jdbc.update(\"insert into tasks values (1)\");");
+        var failure = assertThrows(MojoFailureException.class, () -> verify(empty, graph));
+        assertTrue(failure.getMessage().contains("SK002: org.springframework.messaging.core."
+                + "CachingDestinationResolverProxy.afterPropertiesSet"), failure.getMessage());
+    }
+
+    private void callback(Path changed, String body) throws Exception {
+        var classes = compile("""
+                package org.springframework.messaging.core;
+                class CachingDestinationResolverProxy implements org.springframework.beans.factory.InitializingBean {
+                    org.springframework.jdbc.core.JdbcTemplate jdbc;
+                    public void afterPropertiesSet() { %s }
+                }
+                """.formatted(body));
+        String entry = "org/springframework/messaging/core/CachingDestinationResolverProxy.class";
+        try (var jar = new JarOutputStream(Files.newOutputStream(changed))) {
+            jar.putNextEntry(new JarEntry(entry));
+            Files.copy(classes.resolve(entry), jar);
+        }
     }
 
     private ApplicationChecks verify(Path classes, Map<Path, String> graph) throws Exception {

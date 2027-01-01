@@ -18,7 +18,7 @@ class ConformanceProfileTests {
             application=example:workflow
             profile=workflow
             version=1.0
-            rules=SK001-SK009/0.4.3
+            rules=SK001-SK009/0.4.4
             """;
     private static final String PROFILE = ID + """
             projection=example.Projection
@@ -97,7 +97,7 @@ class ConformanceProfileTests {
     }
 
     @Test void evenPinnedReviewsCannotChangeRulesOrWaiveInvariants() throws IOException {
-        for (String change : List.of("schema=2", "version=2.0", "rules=SK001/0.4.3", "exceptions=waive",
+        for (String change : List.of("schema=2", "version=2.0", "rules=SK001/0.4.4", "exceptions=waive",
                 "receipts=payload", "erasure=optional", "lifecycle=archive", "predecessors=1,1", "predecessors=2",
                 "predecessors=9", "migrations=2,1", "downstream=qualified")) {
             String field = "(?m)^" + change.split("=")[0] + "=.*$";
