@@ -134,6 +134,24 @@ final class FrameworkApi {
                     SPRING + "scheduling/quartz/SimpleTriggerFactoryBean",
                     SPRING + "ui/freemarker/FreeMarkerConfigurationFactoryBean"));
 
+    // Runtime closure of the stock decoder construction only. Not general framework implementations.
+    static final Set<String> DECODER_DEPENDENCIES = Set.of(
+            "f8ead8943401081dea0aa824b5b1ba40a0e4ed297a572a0f02258150a0b62357", // commons-logging-1.3.6.jar
+            "33152ea83ec50d22706fdaf3b07acbcd716f9a68edcabdd7c4d02843cbdcdcf6", // nimbus-jose-jwt-10.9.1.jar
+            "1fc6d95259fce6c7a6add90aaf33a26761b8bc8f1207d5f3701b819ad32eb27b", // micrometer-commons-1.17.4.jar
+            "fe8e64d39212ee41699d7878c1b5aababd97484891be6bbc4cb02c4da0d02851", // micrometer-observation-1.17.4.jar
+            "070d75f261fe4c5b8202508366715f7f2d4660f88c8ef7e6d3575e48c9683b66", // jspecify-1.0.1.jar
+            "b78d4d1c5906cc75f28c1cb3a6c8244b65874222a677e0720f29276cafde2e2e", // spring-security-core-7.1.4.jar
+            "0927882aadae5056721a56f260a460598883c150b29aaf4172ddd367170f18d3", // spring-security-crypto-7.1.4.jar
+            "79ff7a7148c2fd0b0cafab6ca9e076fdbfa1dac4f432a9c3fe1a9eff0f699f9b", // spring-security-oauth2-core-7.1.4.jar
+            "e9d532470d1ac2cd17aafad7721323b810d844dc5f93117a98b159c34f9725bf", // spring-security-oauth2-jose-7.1.4.jar
+            "1a0278668b6668ca949c942e840b981eb0db6516e7d6f6497ba2fc518be71d92", // spring-aop-7.0.12.jar
+            "41941fd5b9c496ebfb7592bd6e03a127584efe705e5f596e43c1291c1240bbba", // spring-beans-7.0.12.jar
+            "5697d1ce7fbe6b8477a634dc823152c585982e9e89ee5b42092781d4456437dd", // spring-context-7.0.12.jar
+            "b3e8b293e671feac44cafc19453efc3ddc67d2f69ac98a2a4345f2c573d8e2ec", // spring-core-7.0.12.jar
+            "a267c8e919147b561d3fcfa9a8ba8cf2a155ac8e0516b9580788c5a57263c5ac", // spring-expression-7.0.12.jar
+            "9515099502f25beae577ccb1dc59cb52e98ad728679d5a403c63b6f735a7085a"); // spring-web-7.0.12.jar
+
     private static final Pattern PLATFORM_TYPES = Pattern.compile(
             "java/lang/(Object|Record|Enum|Iterable|Runnable|AutoCloseable|Comparable|String|StringBuilder|StringBuffer|"
             + "CharSequence|Number|Boolean|Character|Byte|Short|Integer|Long|Float|Double|Math|StrictMath|Throwable|Exception|"
