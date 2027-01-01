@@ -281,11 +281,36 @@ public class OwnershipProbe {
     elif name in ('extra-route', 'extra-proven'):
         source = controller.read_text()
         method = source[source.index('    @GetMapping('):source.index('    @PostMapping(')]
+        fragment = method.replace('produces =', 'params = "fragment", produces =').replace('String html(', 'String fragment(')
         replace(controller, method, method + method.replace('/presentation/ledgerling', '/presentation/extra')
-                .replace('String html(', 'String htmlExtra('))
+                .replace('String html(', 'String htmlExtra(') + fragment)
+        post = source[source.index('    @PostMapping('):source.index('    @org.springframework.web.bind.annotation.ExceptionHandler')]
+        replace(controller, post, post + post.replace('MediaType.APPLICATION_FORM_URLENCODED_VALUE', '"application/json"')
+                .replace('String> invoke(', 'String> invokeJson(')
+                .replace('@RequestParam MultiValueMap', '@org.springframework.web.bind.annotation.RequestBody '
+                         'org.springframework.util.LinkedMultiValueMap'))
+        http = app / TEST / 'ApplicationBootTests.java'
+        prefix = '@HttpRouteContract.Covers({"GET /presentation/ledgerling;mvc1;r=text/html",'
+        covers = prefix + '''
+        "GET /presentation/ledgerling;mvc1;p=fragment;r=text/html",
+        "POST /presentation/intents/{offerId};mvc1;c=application/json;r=text/event-stream",'''
         if name == 'extra-proven':
-            prefix = '@HttpRouteContract.Covers({"GET /presentation/ledgerling",'
-            replace(app / TEST / 'ApplicationBootTests.java', prefix, prefix + ' "GET /presentation/extra",')
+            covers += ' "GET /presentation/extra;mvc1;r=text/html",'
+        replace(http, prefix, covers)
+        # Each worker consumes its own projection and the offer from the corresponding presentation.
+        replace(http, 'String id = "http-" + action.qualifiedName();', '''String id = "http-" + action.qualifiedName()
+                + (route.contains(";p=fragment;") || route.contains(";c=application/json;") ? "-fragment" : "");''')
+        replace(http, '        var request = HttpRequest.newBuilder(', '''        if (route.contains(";p=fragment;")) path += "&fragment";
+        var request = HttpRequest.newBuilder(''')
+        form = 'request.header("Content-Type", "application/x-www-form-urlencoded").POST(HttpRequest.BodyPublishers.ofString(body));'
+        replace(http, 'var body = form(Map.of(', 'var values = Map.of(')
+        replace(http, 'records ? received : "true"));', 'records ? received : "true");')
+        replace(http, form, '''if (route.contains(";c=application/json;")) {
+                var fields = new java.util.TreeMap<String, List<String>>();
+                values.forEach((key, value) -> fields.put(key, List.of(value)));
+                String json = new tools.jackson.databind.json.JsonMapper().writeValueAsString(fields);
+                request.header("Content-Type", "application/json").POST(HttpRequest.BodyPublishers.ofString(json));
+            } else ''' + form.replace('ofString(body)', 'ofString(form(values))'))
     elif name.startswith('denial-'):
         response = 'ResponseEntity.status(403)'
         if name == 'denial-body':

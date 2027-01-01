@@ -18,7 +18,10 @@ class OperationChecksTests {
     private final Properties index = new Properties();
     private static final String ROUTE = """
             package org.springframework.web.bind.annotation;
-            @java.lang.annotation.Retention(java.lang.annotation.RetentionPolicy.RUNTIME) public @interface GetMapping { String[] path() default {}; }
+            @java.lang.annotation.Retention(java.lang.annotation.RetentionPolicy.RUNTIME) public @interface GetMapping {
+                String[] path() default {}; String[] params() default {}; String[] produces() default {};
+                String[] headers() default {};
+            }
             """;
     private static final String BEAN = """
             package org.springframework.context.annotation;
@@ -45,8 +48,28 @@ class OperationChecksTests {
                 "GET /records/{key}", "View.view(Lio/github/gmcnicol/kernel/application/Kernel;)Ljava/lang/Object;"),
                 one.httpRegistrations());
         var many = verify(source.formatted("\"/first\", \"/second\""));
-        var failure = assertThrows(MojoFailureException.class, many::protectedRoutes);
-        assertTrue(failure.getMessage().startsWith("SK006:") && failure.getMessage().contains("View.view"));
+        assertEquals(java.util.Set.of("HTTP:GET /first", "HTTP:GET /second"), many.protectedRoutes());
+    }
+
+    @Test void conditionsAndPathAlternativesAreDistinctCompiledOperations() throws Exception {
+        String view = MAPPED + """
+                class View {
+                    @GetMapping(path="/items") String page() { return "ok"; }
+                    @GetMapping(path={"/items", "/alias"}, %s) String fragment() { return "ok"; }
+                }
+                """;
+        var checks = verify(view.formatted("params=\"rows\", produces=\"text/html\""));
+        assertEquals(java.util.Set.of("GET /items", "GET /items;mvc1;p=rows;r=text/html",
+                "GET /alias;mvc1;p=rows;r=text/html"), checks.httpRegistrations().keySet());
+        for (String condition : List.of("params={}", "params=\"!rows\"", "headers=\"X-Mode\"",
+                "produces=\"*/*\"", "produces=\"text/html\"", "params=\"rows;other\"")) {
+            var unsupported = verify(view.formatted(condition));
+            assertTrue(assertThrows(MojoFailureException.class, unsupported::httpRegistrations)
+                    .getMessage().startsWith("SK006:"));
+        }
+        var ambiguous = verify(view.replace("path=\"/items\"", "path=\"/items\", params=\"page\"")
+                .formatted("params=\"rows\""));
+        assertThrows(MojoFailureException.class, ambiguous::httpRegistrations);
     }
 
     @Test void evaluationIsNotAReleaseButReturningTheSameSourceOrItsCountIs() throws Exception {

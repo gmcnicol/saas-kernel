@@ -20,6 +20,9 @@ final class OperationInventory {
     static final String BEAN = "L" + SPRING + "context/annotation/Bean;";
 
     static final Map<String, String> LIFECYCLE = Map.ofEntries(
+            Map.entry(SPRING + "modulith/ApplicationModuleInitializer", "initialize"),
+            Map.entry(SPRING + "web/filter/GenericFilterBean", "doFilter"),
+            Map.entry(SPRING + "web/filter/OncePerRequestFilter", "doFilterInternal"),
             Map.entry(SPRING + "boot/ApplicationRunner", "run"),
             Map.entry(SPRING + "boot/CommandLineRunner", "run"),
             Map.entry(SPRING + "context/ApplicationListener", "onApplicationEvent"),

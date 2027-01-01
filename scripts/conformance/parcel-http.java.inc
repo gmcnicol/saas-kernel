@@ -26,7 +26,7 @@
         var payload = Map.of("intentId", intent.toString(), "actionType", ShippingActions.SHIP.qualifiedName(),
                 "payloadType", ShipParcel.TYPE.qualifiedName(), "payloadVersion", "1",
                 "trackingCode", "shipment-" + intent, "express", "true");
-        String path = route.substring(5).replace("{offerId}", shippingOffer.toString());
+        String path = route.split(";", 2)[0].substring(5).replace("{offerId}", shippingOffer.toString());
         var request = HttpRequest.newBuilder(URI.create("http://localhost:" + serverPort + path))
                 .header("Authorization", basic("accountant"))
                 .header("Content-Type", "application/x-www-form-urlencoded")
